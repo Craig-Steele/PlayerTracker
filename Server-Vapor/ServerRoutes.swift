@@ -1452,6 +1452,9 @@ func routes(
                 standardDie: (await campaignStore.library()).standardDie
             ) ?? created
         }
+        if existingCharacter == nil {
+            await userStore.persistQuietCharacters(force: true)
+        }
         await refreshPlayerClaimActivity(campaign: campaign, session: session, userStore: userStore)
         var updatedCampaign = campaign
         var updateEvent = "state-updated"

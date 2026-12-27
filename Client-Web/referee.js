@@ -355,6 +355,7 @@ window.addEventListener('DOMContentLoaded', () => {
   let selectedConditions = new Set();
   let selectedCharacterId = null;
   let currentPlayers = [];
+  let openRefereeRowMenuCharacterId = null;
   let conditionsPanelOpen = false;
   let expandedOrderStatsCharacterId = null;
   let initiativeEditorCharacterId = null;
@@ -3211,6 +3212,7 @@ window.addEventListener('DOMContentLoaded', () => {
     overflowMenu.setAttribute('aria-hidden', 'true');
     overflowMenu.style.position = 'fixed';
     overflowMenu.style.zIndex = '10000';
+    overflowMenu.dataset.characterId = player.id;
     overflowMenu._overflowToggle = overflowToggle;
     document.body.appendChild(overflowMenu);
 
@@ -4234,6 +4236,7 @@ window.addEventListener('DOMContentLoaded', () => {
     overflowMenu.setAttribute('aria-hidden', 'true');
     overflowMenu.style.position = 'fixed';
     overflowMenu.style.zIndex = '10000';
+    overflowMenu.dataset.characterId = player.id;
     overflowMenu._overflowToggle = overflowToggle;
     document.body.appendChild(overflowMenu);
 
@@ -4952,8 +4955,14 @@ window.addEventListener('DOMContentLoaded', () => {
    * @returns {void}
    */
   function closeRefereeRowOverflowMenus(exceptMenu = null) {
+    if (!exceptMenu) {
+      openRefereeRowMenuCharacterId = null;
+    }
     document.querySelectorAll('.referee-row-menu, .party-treasure-row-menu').forEach((menu) => {
       if (menu === exceptMenu) return;
+      if (menu.dataset.characterId === openRefereeRowMenuCharacterId) {
+        openRefereeRowMenuCharacterId = null;
+      }
       menu.classList.add('hidden');
       menu.setAttribute('aria-hidden', 'true');
       const toggle = menu._overflowToggle;
@@ -5354,6 +5363,7 @@ window.addEventListener('DOMContentLoaded', () => {
     const openOverflowMenu = () => {
       closeExpandedOrderStats();
       closeRefereeRowOverflowMenus(overflowMenu);
+      openRefereeRowMenuCharacterId = player.id;
       overflowMenu.classList.remove('hidden');
       overflowMenu.setAttribute('aria-hidden', 'false');
       overflowToggle.setAttribute('aria-expanded', 'true');
@@ -5566,6 +5576,9 @@ window.addEventListener('DOMContentLoaded', () => {
    */
   function renderTurnTable(players, currentTurnId) {
     if (!playersBody) return;
+    if (!players.some((player) => player.id === openRefereeRowMenuCharacterId)) {
+      openRefereeRowMenuCharacterId = null;
+    }
     document.querySelectorAll('.referee-row-menu').forEach((menu) => menu.remove());
     playersBody.innerHTML = '';
     if (players.length === 0) {
@@ -5721,6 +5734,9 @@ window.addEventListener('DOMContentLoaded', () => {
       tr.appendChild(hpTd);
       tr.appendChild(conditionsTd);
       playersBody.appendChild(tr);
+      if (p.id === openRefereeRowMenuCharacterId) {
+        openOverflowMenu();
+      }
     });
   }
 

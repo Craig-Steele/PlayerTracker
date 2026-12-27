@@ -3,6 +3,14 @@ import Fluent
 import FluentSQLiteDriver
 import Vapor
 
+private struct PersistCharactersOnShutdown: LifecycleHandler {
+    let userStore: UserStore
+
+    func shutdownAsync(_ application: Application) async {
+        await userStore.persistQuietCharacters(force: true)
+    }
+}
+
 struct ServerBootstrapOptions {
     var hostname: String
     var port: Int
@@ -143,6 +151,7 @@ enum ServerBootstrap {
             withIntermediateDirectories: true
         )
         app.databases.use(.sqlite(.file(options.databaseFileURL.path)), as: .sqlite)
+        app.lifecycle.use(PersistCharactersOnShutdown(userStore: app.userStore))
         DatabaseMigrations.register(on: app)
         try await app.autoMigrate()
         try await DatabaseMigrations.verifyShape(on: app.db)
