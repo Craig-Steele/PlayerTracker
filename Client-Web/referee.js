@@ -120,7 +120,6 @@ const refereeVisibilityHelpers = window.PlayerTrackerRefereeVisibility || {
   )
 };
 const PARTY_TREASURE_CATEGORY_FALLBACK_GLYPH = '❓';
-const HEALTH_SAVE_DELAY_MS = 600;
 const PARTY_TREASURE_CONTAINER_GLYPH =
   (window.PlayerTrackerPartyTreasure && window.PlayerTrackerPartyTreasure.CONTAINER_GLYPH) || '🧳';
 const inventoryView = window.PlayerTrackerInventoryView || {};
@@ -353,7 +352,6 @@ window.addEventListener('DOMContentLoaded', () => {
   let selectedCreatureLibrary = null;
   let creatureLibraryRequestController = null;
   let creatureLibrarySearchTimer = null;
-  const healthSaveTimers = new Map();
   let selectedConditions = new Set();
   let selectedCharacterId = null;
   let currentPlayers = [];
@@ -5782,7 +5780,7 @@ window.addEventListener('DOMContentLoaded', () => {
       }
     }
     updateOptimisticHealthDisplay(player);
-    scheduleHealthSave(player);
+    void submitStatAdjustment(player, statKey, delta);
   }
 
   function updateOptimisticHealthDisplay(player) {
@@ -5818,20 +5816,24 @@ window.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  function scheduleHealthSave(player) {
-    const timerKey = player.id || player.name;
-    if (!timerKey) return;
-    const previousTimer = healthSaveTimers.get(timerKey);
-    if (previousTimer) clearTimeout(previousTimer);
-
-    const timer = setTimeout(() => {
-      healthSaveTimers.delete(timerKey);
-      // The save broadcasts state-updated. Let the live stream perform the
-      // authoritative refresh after the final button press.
-      skipRefresh = false;
-      void saveCharacterEntry(player, { reloadState: false });
-    }, HEALTH_SAVE_DELAY_MS);
-    healthSaveTimers.set(timerKey, timer);
+  async function submitStatAdjustment(player, statId, adjustment) {
+    if (!player?.id || !activeCampaignId) return;
+    try {
+      const res = await fetch('/characters/stat-adjustment', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ characterId: player.id, statId, adjustment })
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.reason || `Server returned ${res.status}`);
+      }
+    } catch (err) {
+      if (statusDiv) {
+        statusDiv.textContent = `Failed to adjust ${statId}: ${err instanceof Error ? err.message : String(err)}`;
+      }
+      await loadState();
+    }
   }
 
   /**

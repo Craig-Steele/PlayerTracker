@@ -185,7 +185,6 @@ const {
     return isReal(fallback) ? fallback : '';
   }
 };
-const AUTO_SAVE_DELAY_MS = 600;
 const LOCAL_DRAFT_PREFIX = 'characterDrafts:';
 const LOCAL_TEMP_HP_VISIBILITY_PREFIX = 'characterTempHpVisibility:';
 
@@ -1010,7 +1009,6 @@ window.addEventListener('DOMContentLoaded', () => {
   let currentPlayerSessionId = '';
   let statInputs = new Map();
   let addStatInputs = new Map();
-  const perCharacterSaveTimers = new Map();
   let isCreatingCharacter = false;
   let conditionsPanelOpen = false;
   let initiativeEditorCharacterId = null;
@@ -4345,22 +4343,23 @@ const preferPlayerView = viewMode === 'player' || playerPath;
     myCharacters.push(savedCharacter);
   }
 
-  function scheduleCharacterSave(character) {
-    if (!character) return;
-    const timerKey = character.id || character.name;
-    if (!timerKey) return;
-    if (perCharacterSaveTimers.has(timerKey)) {
-      clearTimeout(perCharacterSaveTimers.get(timerKey));
+  async function submitStatAdjustment(character, statId, adjustment) {
+    if (!character?.id || !currentCampaignId) return;
+    try {
+      const res = await fetch('/characters/stat-adjustment', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ characterId: character.id, statId, adjustment })
+      });
+      if (!res.ok) {
+        throw new Error(await responseErrorMessage(res));
+      }
+    } catch (err) {
+      if (statusDiv) {
+        statusDiv.textContent = `Failed to adjust ${statId}: ${err instanceof Error ? err.message : String(err)}`;
+      }
+      await loadState();
     }
-    const timer = setTimeout(() => {
-      // The save broadcasts state-updated. Let the live stream perform the
-      // authoritative state refresh so the posting client does not fetch the
-      // same state once locally and once again from its broadcast.
-      skipRefresh = false;
-      saveCharacterEntry(character, { reloadState: false });
-      perCharacterSaveTimers.delete(timerKey);
-    }, AUTO_SAVE_DELAY_MS);
-    perCharacterSaveTimers.set(timerKey, timer);
   }
 
   async function saveCharacterEntry(character, options = {}) {
@@ -4885,16 +4884,10 @@ function getOwnerName() {
     return { overflow, openOverflowMenu };
   }
 
-  function clearPendingCharacterSaveTimers() {
-    perCharacterSaveTimers.forEach((timer) => clearTimeout(timer));
-    perCharacterSaveTimers.clear();
-  }
-
   function syncMyCharacterStatsFromState(players) {
     if (displayOnly) return;
     if (typeof currentPlayerSessionId === 'undefined' || !currentPlayerSessionId || !Array.isArray(players)) return;
     if (encounterState === 'new') {
-      clearPendingCharacterSaveTimers();
       myCharacters = myCharacters.map((character) => ({
         ...character,
         initiative: null
@@ -5024,8 +5017,7 @@ function getOwnerName() {
       renderEncounterRows(lastEncounterSnapshot);
     }
     updateDraftForCharacter(character);
-    scheduleCharacterSave(character);
-    skipRefresh = true;
+    void submitStatAdjustment(character, statKey, delta);
   }
 
   function closeExpandedOrderStats() {

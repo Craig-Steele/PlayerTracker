@@ -74,18 +74,18 @@ struct CampaignMemberCreateInput: Content {
     }
 }
 
-struct StatEntry: Content {
+struct StatEntry: Content, Equatable {
     let key: String
     let current: Int
     let max: Int
 }
 
-struct CurrencyAmount: Content {
+struct CurrencyAmount: Content, Equatable {
     let unitId: String
     let amount: Int
 }
 
-struct InventoryEntry: Content {
+struct InventoryEntry: Content, Equatable {
     let id: UUID?
     let name: String
     let quantity: Int
@@ -334,6 +334,10 @@ struct AuthSessionResponse: Content {
     let user: AuthUserResponse
 }
 
+struct OwnerSetupAvailabilityResponse: Content {
+    let available: Bool
+}
+
 struct PlayerJoinInput: Content {
     let displayName: String
     let inviteToken: String?
@@ -391,7 +395,7 @@ struct PartyTreasureClaimInput: Content {
     }
 }
 
-struct CharacterState {
+struct CharacterState: Equatable {
     let id: UUID
     var campaignName: String
     var ownerId: UUID
@@ -568,4 +572,10 @@ struct CharacterVisibilityInput: Content {
 
 struct CharacterRenameInput: Content {
     let name: String
+}
+
+struct StatAdjustmentInput: Content {
+    let characterId: UUID
+    let statId: String
+    let adjustment: Int
 }

@@ -8,7 +8,45 @@ private struct UserStoreKey: StorageKey {
 
 // Concurrency-safe store for character and turn state.
 actor UserStore {
-    private var storage: [UUID: CharacterState] = [:]
+    @dynamicMemberLookup
+    private struct StoredCharacter {
+        var character: CharacterState
+        var revision: UInt64
+        var broadcastRevision: UInt64
+        var persistedRevision: UInt64
+        var lastChangedAt: ContinuousClock.Instant
+        var persistenceInFlightRevision: UInt64?
+        var campaignID: UUID?
+
+        subscript<Value>(dynamicMember keyPath: KeyPath<CharacterState, Value>) -> Value {
+            character[keyPath: keyPath]
+        }
+
+        subscript<Value>(dynamicMember keyPath: WritableKeyPath<CharacterState, Value>) -> Value {
+            get { character[keyPath: keyPath] }
+            set { character[keyPath: keyPath] = newValue }
+        }
+
+        init(
+            character: CharacterState,
+            campaignID: UUID?,
+            now: ContinuousClock.Instant,
+            isLoaded: Bool
+        ) {
+            self.character = character
+            self.campaignID = campaignID
+            revision = isLoaded ? 0 : 1
+            broadcastRevision = 0
+            persistedRevision = isLoaded ? 0 : 0
+            lastChangedAt = now
+            persistenceInFlightRevision = nil
+        }
+    }
+
+    private var storage: [UUID: StoredCharacter] = [:]
+    private let syncClock = ContinuousClock()
+    private var pendingBroadcastEvents: [String: (event: String, sequence: UInt64)] = [:]
+    private var nextBroadcastEventSequence: UInt64 = 0
     private var campaignTurns: [String: TurnState] = [:]
     private var database: (any Database)?
     private var currentCampaignID: UUID?
@@ -26,8 +64,113 @@ actor UserStore {
         var currentTurnID: UUID?
     }
 
+    private func storeCharacter(_ character: CharacterState, forceChange: Bool = false) {
+        if var stored = storage[character.id] {
+            guard forceChange || stored.character != character else { return }
+            stored.character = character
+            stored.revision &+= 1
+            stored.lastChangedAt = syncClock.now
+            storage[character.id] = stored
+            return
+        }
+        storage[character.id] = StoredCharacter(
+            character: character,
+            campaignID: currentCampaignName == character.campaignName ? currentCampaignID : nil,
+            now: syncClock.now,
+            isLoaded: false
+        )
+    }
+
+    func pendingCharacterBroadcastRevisions(campaignName: String) -> [UUID: UInt64] {
+        Dictionary(uniqueKeysWithValues: storage.compactMap { id, stored in
+            guard stored.campaignName == campaignName,
+                  stored.revision > stored.broadcastRevision else { return nil }
+            return (id, stored.revision)
+        })
+    }
+
+    func queueCharacterBroadcastEvent(campaignName: String, event: String) {
+        nextBroadcastEventSequence &+= 1
+        let current = pendingBroadcastEvents[campaignName]
+        let selectedEvent = current?.event == "campaign-updated" && event == "state-updated"
+            ? "campaign-updated"
+            : event
+        pendingBroadcastEvents[campaignName] = (selectedEvent, nextBroadcastEventSequence)
+    }
+
+    func pendingCharacterBroadcastEvent(campaignName: String) -> (event: String, sequence: UInt64)? {
+        pendingBroadcastEvents[campaignName]
+    }
+
+    func markCharacterBroadcasted(
+        _ revisions: [UUID: UInt64],
+        campaignName: String,
+        event: String,
+        eventSequence: UInt64?
+    ) {
+        for (id, revision) in revisions {
+            guard var stored = storage[id] else { continue }
+            stored.broadcastRevision = max(stored.broadcastRevision, revision)
+            if stored.campaignID != currentCampaignID,
+               stored.revision <= stored.persistedRevision,
+               stored.revision <= stored.broadcastRevision {
+                storage.removeValue(forKey: id)
+            } else {
+                storage[id] = stored
+            }
+        }
+        if let eventSequence,
+           let pending = pendingBroadcastEvents[campaignName],
+           pending.sequence == eventSequence,
+           pending.event == event {
+            pendingBroadcastEvents.removeValue(forKey: campaignName)
+        }
+    }
+
+    func persistQuietCharacters(force: Bool = false) async {
+        guard let database else { return }
+        let now = syncClock.now
+        let due = storage.compactMap { id, stored -> (UUID, CharacterState, UUID, UInt64)? in
+            guard let campaignID = stored.campaignID,
+                  stored.revision > stored.persistedRevision,
+                  stored.persistenceInFlightRevision.map({ $0 < stored.revision }) ?? true,
+                  force || now - stored.lastChangedAt >= .seconds(5) else { return nil }
+            return (id, stored.character, campaignID, stored.revision)
+        }
+
+        for (id, character, campaignID, revision) in due {
+            guard var stored = storage[id], stored.revision >= revision else { continue }
+            stored.persistenceInFlightRevision = revision
+            storage[id] = stored
+            do {
+                try await performDatabaseAction {
+                    try await DatabasePersistence.persistCharacter(character, campaignID: campaignID, on: database)
+                }
+                guard var latest = storage[id] else { continue }
+                latest.persistedRevision = max(latest.persistedRevision, revision)
+                if latest.persistenceInFlightRevision == revision {
+                    latest.persistenceInFlightRevision = nil
+                }
+                if latest.campaignID != currentCampaignID,
+                   latest.revision <= latest.persistedRevision,
+                   latest.revision <= latest.broadcastRevision {
+                    storage.removeValue(forKey: id)
+                } else {
+                    storage[id] = latest
+                }
+            } catch {
+                if var latest = storage[id], latest.persistenceInFlightRevision == revision {
+                    latest.persistenceInFlightRevision = nil
+                    storage[id] = latest
+                }
+                print("Failed to persist character update:", error)
+            }
+        }
+    }
+
     func resetMemoryForTesting() {
         storage.removeAll()
+        pendingBroadcastEvents.removeAll()
         campaignTurns.removeAll()
         database = nil
         currentCampaignID = nil
@@ -44,31 +187,6 @@ actor UserStore {
             return TurnState(roundIndex: 1, turnIndex: 0, currentTurnID: nil)
         }
         return campaignTurns[campaignName] ?? TurnState(roundIndex: 1, turnIndex: 0, currentTurnID: nil)
-    }
-
-    private func persistConfiguredCampaignCharacters() async throws {
-        try await performDatabaseAction {
-            guard let database, let campaignID = currentCampaignID, let campaignName = currentCampaignName else {
-                return
-            }
-            let desiredCharacters = storage.values.filter { $0.campaignName == campaignName }
-            let desiredIDs = Set(desiredCharacters.map(\.id))
-            let existingCharacters = try await DatabasePersistence.loadCharacters(
-                campaignID: campaignID,
-                campaignName: campaignName,
-                on: database
-            )
-            for existing in existingCharacters where desiredIDs.contains(existing.id) == false {
-                try await DatabasePersistence.deleteCharacter(id: existing.id, on: database)
-            }
-            for state in desiredCharacters {
-                try await DatabasePersistence.persistCharacter(
-                    state,
-                    campaignID: campaignID,
-                    on: database
-                )
-            }
-        }
     }
 
     private func persistConfiguredCampaignEncounter(
@@ -131,6 +249,9 @@ actor UserStore {
         rulesetId: String,
         on database: any Database
     ) async throws {
+        if currentCampaignID != nil {
+            await persistQuietCharacters(force: true)
+        }
         self.database = database
         self.currentCampaignName = campaignName
         self.currentRulesetId = rulesetId
@@ -142,7 +263,7 @@ actor UserStore {
                     rulesetId: rulesetId,
                     on: database
                 )
-                storage.removeAll()
+                storage = storage.filter { $0.value.revision > $0.value.persistedRevision || $0.value.revision > $0.value.broadcastRevision }
                 campaignTurns[campaignName] = TurnState(roundIndex: 1, turnIndex: 0, currentTurnID: nil)
                 currentEncounterState = .new
                 currentRefereeSessionIDs = []
@@ -168,7 +289,13 @@ actor UserStore {
                 campaignID: loaded.id,
                 on: database
             )
-            storage = Dictionary(uniqueKeysWithValues: loadedCharacters.map { ($0.id, $0) })
+            var loadedStorage = Dictionary(uniqueKeysWithValues: loadedCharacters.map {
+                ($0.id, StoredCharacter(character: $0, campaignID: loaded.id, now: syncClock.now, isLoaded: true))
+            })
+            for (id, stored) in storage where stored.revision > stored.persistedRevision || stored.revision > stored.broadcastRevision {
+                loadedStorage[id] = stored
+            }
+            storage = loadedStorage
             applyRefereeFlags()
             await expireStaleClaims(
                 campaignName: campaignName,
@@ -191,11 +318,11 @@ actor UserStore {
             campaignTurns[newName] = turnState
         }
 
-        let affectedIDs = storage.values.filter { $0.campaignName == oldName }.map(\.id)
+        let affectedIDs = storage.values.filter { $0.campaignName == oldName }.map { $0.id }
         for id in affectedIDs {
             guard var state = storage[id] else { continue }
             state.campaignName = newName
-            storage[id] = state
+            storeCharacter(state.character)
         }
     }
 
@@ -239,8 +366,7 @@ actor UserStore {
             $0.useAppInitiativeRoll
         }
         var processedGroupIds = Set<UUID>()
-        var updatedAny = false
-        for var state in candidates {
+        for state in candidates {
             if let groupId = state.initiativeGroupId {
                 guard processedGroupIds.insert(groupId).inserted else { continue }
                 let groupMembers = storage.values.filter {
@@ -255,28 +381,21 @@ actor UserStore {
                     continue
                 }
                 for member in groupMembers {
-                    storage[member.id] = {
-                        var updated = member
+                    let updated = {
+                        var updated = member.character
                         updated.initiative = Double(roll)
                         return updated
                     }()
+                    storeCharacter(updated)
                 }
-                updatedAny = true
                 continue
             }
             guard let roll = rolledInitiativeValue(standardDie: standardDie, bonus: state.initiativeBonus) else {
                 continue
             }
-            state.initiative = Double(roll)
-            storage[state.id] = state
-            updatedAny = true
-        }
-        if updatedAny, campaignName == currentCampaignName {
-            do {
-                try await persistConfiguredCampaignCharacters()
-            } catch {
-                print("Failed to persist referee initiative rolls:", error)
-            }
+            var updated = state.character
+            updated.initiative = Double(roll)
+            storeCharacter(updated)
         }
     }
 
@@ -286,7 +405,7 @@ actor UserStore {
 
     private func applyRefereeFlags(for campaignName: String? = nil) {
         let targetCampaignName = campaignName ?? currentCampaignName
-        for (id, var state) in storage {
+        for (_, var state) in storage {
             guard targetCampaignName == nil || state.campaignName == targetCampaignName else { continue }
             let isReferee = isRefereeSession(state.ownerId)
             state.isReferee = isReferee
@@ -294,7 +413,7 @@ actor UserStore {
                 state.isHidden = false
                 state.revealOnTurn = false
             }
-            storage[id] = state
+            storeCharacter(state.character)
         }
     }
 
@@ -322,7 +441,7 @@ actor UserStore {
         conditions: Set<String>?
     ) async -> PlayerView {
         let resolvedId = id ?? UUID()
-        var state = storage[resolvedId] ?? CharacterState(
+        var state = storage[resolvedId]?.character ?? CharacterState(
             id: resolvedId,
             campaignName: campaignName,
             ownerId: ownerId,
@@ -412,40 +531,14 @@ actor UserStore {
             state.claimedDisplayName = ownerName
             state.claimedAt = Date()
         }
-        storage[resolvedId] = state
-        if currentCampaignName == campaignName {
-            if let campaignID = currentCampaignID {
-                if let database {
-                    do {
-                        try await DatabasePersistence.persistCharacter(
-                            state,
-                            campaignID: campaignID,
-                            on: database
-                        )
-                    } catch {
-                        print("Failed to persist character:", error)
-                    }
-                }
-            }
-        }
+        storeCharacter(state)
         return view(from: state)
     }
 
     func renameCharacter(id: UUID, characterName: String) async {
-        guard var state = storage[id] else { return }
+        guard var state = storage[id]?.character else { return }
         state.characterName = characterName
-        storage[id] = state
-        if state.campaignName == currentCampaignName, let database, let campaignID = currentCampaignID {
-            do {
-                try await DatabasePersistence.persistCharacter(
-                    state,
-                    campaignID: campaignID,
-                    on: database
-                )
-            } catch {
-                print("Failed to persist character rename:", error)
-            }
-        }
+        storeCharacter(state)
     }
 
     private func turnState(for campaignName: String) -> TurnState {
@@ -483,7 +576,7 @@ actor UserStore {
                 $0.campaignName == campaignName &&
                 $0.claimedSessionId == ownerId
             }
-            .map { view(from: $0) }
+            .map { view(from: $0.character) }
             .sorted { $0.name < $1.name }
     }
 
@@ -492,22 +585,28 @@ actor UserStore {
     }
 
     func get(name: String, campaignName: String) -> CharacterState? {
-        storage.values.first(where: { $0.campaignName == campaignName && $0.characterName == name })
+        storage.values.first(where: { $0.campaignName == campaignName && $0.characterName == name })?.character
     }
 
     func all(campaignName: String) -> [String: CharacterState] {
         Dictionary(
             uniqueKeysWithValues: storage.values
                 .filter { $0.campaignName == campaignName }
-                .map { ($0.characterName, $0) }
+                .map { ($0.characterName, $0.character) }
         )
     }
 
     func clear() async {
         do {
             try await performDatabaseAction {
-                storage.removeAll()
-                campaignTurns.removeAll()
+                guard let campaignName = currentCampaignName else { return }
+                let characterIDs = storage.compactMap { id, stored in
+                    stored.campaignName == campaignName ? id : nil
+                }
+                for id in characterIDs {
+                    storage.removeValue(forKey: id)
+                }
+                campaignTurns.removeValue(forKey: campaignName)
                 if let database, let campaignID = currentCampaignID {
                     try await DatabasePersistence.deleteCampaignCharacters(campaignID: campaignID, on: database)
                 }
@@ -520,23 +619,28 @@ actor UserStore {
     func resetForNewEncounter(campaignName: String) async {
         let entries = storage.filter { $0.value.campaignName == campaignName }
         var idsToRemove: [UUID] = []
-        for (id, var state) in entries {
+        for (id, state) in entries {
             if state.isReferee {
                 idsToRemove.append(id)
                 continue
             }
-            state.initiative = nil
-            storage[id] = state
+            var updated = state.character
+            updated.initiative = nil
+            storeCharacter(updated)
         }
         for id in idsToRemove {
             storage.removeValue(forKey: id)
         }
         resetTurnState(campaignName: campaignName)
-        if campaignName == currentCampaignName {
-            do {
-                try await persistConfiguredCampaignCharacters()
-            } catch {
-                print("Failed to persist reset encounter:", error)
+        if let database, currentCampaignID != nil {
+            for id in idsToRemove {
+                do {
+                    try await performDatabaseAction {
+                        try await DatabasePersistence.deleteCharacter(id: id, on: database)
+                    }
+                } catch {
+                    print("Failed to delete referee character during encounter reset:", error)
+                }
             }
         }
     }
@@ -573,36 +677,70 @@ actor UserStore {
     }
 
     func characterState(for id: UUID) async -> CharacterState? {
-        storage[id]
+        storage[id]?.character
     }
 
     func replaceCharacterState(_ state: CharacterState) async throws -> PlayerView {
-        storage[state.id] = state
-        if state.campaignName == currentCampaignName {
-            do {
-                try await persistConfiguredCampaignCharacters()
-            } catch {
-                print("Failed to persist replaced character state:", error)
-            }
-        }
+        storeCharacter(state)
         return view(from: state)
     }
 
+    func adjustCharacterStat(
+        id: UUID,
+        statID: String,
+        adjustment: Int,
+        campaignName: String,
+        sessionID: UUID,
+        isReferee: Bool,
+        supportsTempHP: Bool,
+        allowNegativeHealth: Bool
+    ) async throws {
+        guard var state = storage[id], state.campaignName == campaignName else {
+            throw Abort(.notFound, reason: "Character not found.")
+        }
+        guard isReferee || state.ownerId == sessionID || state.claimedSessionId == sessionID else {
+            throw Abort(.forbidden, reason: "Character is not controlled by the current session.")
+        }
+        guard var stat = state.stats[statID] else {
+            throw Abort(.notFound, reason: "Character stat not found.")
+        }
+
+        if supportsTempHP, statID == "HP", adjustment < 0,
+           var tempHP = state.stats["TempHP"] {
+            var damage = adjustment == Int.min ? Int.max : -adjustment
+            let absorbed = min(max(0, tempHP.current), damage)
+            tempHP = StatEntry(key: "TempHP", current: max(0, tempHP.current - absorbed), max: tempHP.max)
+            damage -= absorbed
+            let hpResult = stat.current.subtractingReportingOverflow(damage)
+            let nextHP = hpResult.overflow ? Int.min : hpResult.partialValue
+            stat = StatEntry(
+                key: statID,
+                current: min(stat.max, allowNegativeHealth ? nextHP : max(0, nextHP)),
+                max: stat.max
+            )
+            state.stats["TempHP"] = tempHP
+        } else {
+            let sum = stat.current.addingReportingOverflow(adjustment)
+            let adjusted = sum.overflow
+                ? (adjustment > 0 ? Int.max : Int.min)
+                : sum.partialValue
+            let current = statID == "TempHP"
+                ? max(0, adjusted)
+                : min(stat.max, allowNegativeHealth ? adjusted : max(0, adjusted))
+            stat = StatEntry(key: statID, current: current, max: stat.max)
+        }
+        state.stats[statID] = stat
+        storeCharacter(state.character)
+    }
+
     func renameOwner(ownerId: UUID, newName: String, campaignName: String) async {
-        for (id, var state) in storage {
+        for (_, var state) in storage {
             guard state.campaignName == campaignName, state.ownerId == ownerId else { continue }
             state.ownerName = newName
             if state.claimedSessionId == ownerId {
                 state.claimedDisplayName = newName
             }
-            storage[id] = state
-        }
-        if campaignName == currentCampaignName {
-            do {
-                try await persistConfiguredCampaignCharacters()
-            } catch {
-                print("Failed to persist owner rename:", error)
-            }
+            storeCharacter(state.character)
         }
     }
 
@@ -620,15 +758,8 @@ actor UserStore {
         state.claimedAt = Date()
         state.isReferee = isRefereeSession(ownerId)
         state.isClaimable = false
-        storage[id] = state
-        if campaignName == currentCampaignName {
-            do {
-                try await persistConfiguredCampaignCharacters()
-            } catch {
-                print("Failed to persist character claim:", error)
-            }
-        }
-        return view(from: state)
+        storeCharacter(state.character)
+        return view(from: state.character)
     }
 
     func releaseCharacter(id: UUID, ownerId: UUID, campaignName: String) async throws -> PlayerView {
@@ -642,15 +773,8 @@ actor UserStore {
         state.claimedDisplayName = nil
         state.claimedAt = nil
         state.isClaimable = true
-        storage[id] = state
-        if campaignName == currentCampaignName {
-            do {
-                try await persistConfiguredCampaignCharacters()
-            } catch {
-                print("Failed to persist character release:", error)
-            }
-        }
-        return view(from: state)
+        storeCharacter(state.character)
+        return view(from: state.character)
     }
 
     func forceReleaseCharacter(id: UUID, campaignName: String) async throws -> PlayerView {
@@ -661,15 +785,8 @@ actor UserStore {
         state.claimedDisplayName = nil
         state.claimedAt = nil
         state.isClaimable = true
-        storage[id] = state
-        if campaignName == currentCampaignName {
-            do {
-                try await persistConfiguredCampaignCharacters()
-            } catch {
-                print("Failed to persist forced character release:", error)
-            }
-        }
-        return view(from: state)
+        storeCharacter(state.character)
+        return view(from: state.character)
     }
 
     func releaseCharacterToPool(id: UUID, campaignName: String) async throws -> PlayerView {
@@ -683,48 +800,25 @@ actor UserStore {
         state.claimedDisplayName = nil
         state.claimedAt = nil
         state.isClaimable = true
-        storage[id] = state
-        if campaignName == currentCampaignName {
-            do {
-                try await persistConfiguredCampaignCharacters()
-            } catch {
-                print("Failed to persist claim-pool release:", error)
-            }
-        }
-        return view(from: state)
+        storeCharacter(state.character)
+        return view(from: state.character)
     }
 
     func releaseClaims(for ownerId: UUID, campaignName: String) async {
-        var changed = false
-        for (id, var state) in storage {
+        for (_, var state) in storage {
             guard state.campaignName == campaignName, state.claimedSessionId == ownerId else { continue }
             state.claimedSessionId = nil
             state.claimedDisplayName = nil
             state.claimedAt = nil
             state.isClaimable = true
-            storage[id] = state
-            changed = true
-        }
-        if changed, campaignName == currentCampaignName {
-            do {
-                try await persistConfiguredCampaignCharacters()
-            } catch {
-                print("Failed to persist released claims:", error)
-            }
+            storeCharacter(state.character)
         }
     }
 
     func debugSetClaimTimestamp(id: UUID, claimedAt: Date?) async {
         guard var state = storage[id] else { return }
         state.claimedAt = claimedAt
-        storage[id] = state
-        if state.campaignName == currentCampaignName {
-            do {
-                try await persistConfiguredCampaignCharacters()
-            } catch {
-                print("Failed to persist debug claim timestamp:", error)
-            }
-        }
+        storeCharacter(state.character)
     }
 
     func touchClaims(
@@ -732,23 +826,14 @@ actor UserStore {
         campaignName: String,
         claimTimeoutMinutes: Int
     ) async {
-        var changed = false
-        for (id, var state) in storage {
+        for (_, var state) in storage {
             guard state.campaignName == campaignName, state.claimedSessionId == ownerId else { continue }
             if claimTimeoutMinutes == 0 {
                 state.claimedAt = Date().addingTimeInterval(immediateDisconnectGraceSeconds)
             } else {
                 state.claimedAt = Date()
             }
-            storage[id] = state
-            changed = true
-        }
-        if changed, campaignName == currentCampaignName {
-            do {
-                try await persistConfiguredCampaignCharacters()
-            } catch {
-                print("Failed to persist touched claims:", error)
-            }
+            storeCharacter(state.character)
         }
     }
 
@@ -759,8 +844,7 @@ actor UserStore {
         let cutoff = claimTimeoutMinutes == 0
             ? Date()
             : Date().addingTimeInterval(-Double(claimTimeoutMinutes * 60))
-        var changed = false
-        for (id, var state) in storage {
+        for (_, var state) in storage {
             guard state.campaignName == campaignName else { continue }
             guard state.claimedSessionId != nil else { continue }
             if let claimedAt = state.claimedAt, claimedAt > cutoff {
@@ -769,15 +853,7 @@ actor UserStore {
             state.claimedSessionId = nil
             state.claimedDisplayName = nil
             state.claimedAt = nil
-            storage[id] = state
-            changed = true
-        }
-        if changed, campaignName == currentCampaignName {
-            do {
-                try await persistConfiguredCampaignCharacters()
-            } catch {
-                print("Failed to persist expired claims:", error)
-            }
+            storeCharacter(state.character)
         }
     }
 
@@ -915,15 +991,8 @@ actor UserStore {
         if !state.isReferee {
             state.isHidden = false
             state.revealOnTurn = false
-            storage[id] = state
-            if campaignName == currentCampaignName {
-                do {
-                    try await persistConfiguredCampaignCharacters()
-                } catch {
-                    print("Failed to persist visibility change:", error)
-                }
-            }
-            return view(from: state)
+            storeCharacter(state.character)
+            return view(from: state.character)
         }
         if let isHidden {
             state.isHidden = isHidden
@@ -931,7 +1000,7 @@ actor UserStore {
         if let revealOnTurn {
             state.revealOnTurn = revealOnTurn
         }
-        storage[id] = state
+        storeCharacter(state.character)
         if let previousCurrentId {
             let updatedCandidates = sortedStates(
                 campaignName: campaignName,
@@ -950,14 +1019,7 @@ actor UserStore {
                 saveTurnState(updatedTurnState, for: campaignName)
             }
         }
-        if campaignName == currentCampaignName {
-            do {
-                try await persistConfiguredCampaignCharacters()
-            } catch {
-                print("Failed to persist visibility change:", error)
-            }
-        }
-        return view(from: state)
+        return view(from: state.character)
     }
 
     func setCurrentTurn(campaignName: String, characterId: UUID, encounterState: EncounterState) async -> GameState {
@@ -968,7 +1030,7 @@ actor UserStore {
         if target.isHidden {
             target.isHidden = false
             target.revealOnTurn = false
-            storage[target.id] = target
+            storeCharacter(target.character)
         }
 
         let candidates = sortedStates(
@@ -1059,6 +1121,7 @@ actor UserStore {
                 }
                 return true
             }
+            .map(\.character)
             .sorted(by: compareTurnOrder)
     }
 
@@ -1092,10 +1155,10 @@ actor UserStore {
 
     func rollInitiativeForCharacter(id: UUID, standardDie: String?) async -> PlayerView? {
         guard var state = storage[id] else { return nil }
-        guard state.initiative == nil else { return view(from: state) }
-        guard state.useAppInitiativeRoll else { return view(from: state) }
+        guard state.initiative == nil else { return view(from: state.character) }
+        guard state.useAppInitiativeRoll else { return view(from: state.character) }
         guard let roll = rolledInitiativeValue(standardDie: standardDie, bonus: state.initiativeBonus) else {
-            return view(from: state)
+            return view(from: state.character)
         }
 
         if let groupId = state.initiativeGroupId {
@@ -1105,49 +1168,19 @@ actor UserStore {
                 $0.useAppInitiativeRoll
             }
             state.initiative = Double(roll)
-            storage[id] = state
+            storeCharacter(state.character)
             for member in groupMembers {
-                var updated = member
+                var updated = member.character
                 updated.initiative = Double(roll)
-                storage[member.id] = updated
+                storeCharacter(updated)
             }
-            if state.campaignName == currentCampaignName, let database, let campaignID = currentCampaignID {
-                do {
-                    try await DatabasePersistence.persistCharacter(
-                        state,
-                        campaignID: campaignID,
-                        on: database
-                    )
-                    for member in groupMembers where member.id != state.id {
-                        guard let memberState = storage[member.id] else { continue }
-                        try await DatabasePersistence.persistCharacter(
-                            memberState,
-                            campaignID: campaignID,
-                            on: database
-                        )
-                    }
-                } catch {
-                    print("Failed to persist rolled initiative:", error)
-                }
-            }
-            guard let updatedState = storage[id] else { return view(from: state) }
-            return view(from: updatedState)
+            guard let updatedState = storage[id] else { return view(from: state.character) }
+            return view(from: updatedState.character)
         }
 
         state.initiative = Double(roll)
-        storage[id] = state
-        if state.campaignName == currentCampaignName, let database, let campaignID = currentCampaignID {
-            do {
-                try await DatabasePersistence.persistCharacter(
-                    state,
-                    campaignID: campaignID,
-                    on: database
-                )
-            } catch {
-                print("Failed to persist rolled initiative:", error)
-            }
-        }
-        return view(from: state)
+        storeCharacter(state.character)
+        return view(from: state.character)
     }
 
     private func sortedViews(
@@ -1242,7 +1275,7 @@ actor UserStore {
             var updated = currentPlayer
             updated.isHidden = false
             updated.revealOnTurn = false
-            storage[updated.id] = updated
+            storeCharacter(updated)
             players = sortedViews(campaignName: campaignName, includeHidden: includeHidden)
         }
 
@@ -1251,7 +1284,6 @@ actor UserStore {
         let currentView = view(from: currentPlayer)
         if campaignName == currentCampaignName {
             do {
-                try await persistConfiguredCampaignCharacters()
                 try await persistConfiguredCampaignEncounter(currentTurnID: currentView.id)
             } catch {
                 print("Failed to persist encounter state:", error)
@@ -1321,7 +1353,7 @@ actor UserStore {
             var updated = currentPlayer
             updated.isHidden = false
             updated.revealOnTurn = false
-            storage[updated.id] = updated
+            storeCharacter(updated)
             players = sortedViews(campaignName: campaignName, includeHidden: includeHidden)
         }
 
@@ -1330,7 +1362,6 @@ actor UserStore {
         let currentView = view(from: currentPlayer)
         if campaignName == currentCampaignName {
             do {
-                try await persistConfiguredCampaignCharacters()
                 try await persistConfiguredCampaignEncounter(currentTurnID: currentView.id)
             } catch {
                 print("Failed to persist next turn state:", error)

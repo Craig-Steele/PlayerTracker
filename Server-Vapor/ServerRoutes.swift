@@ -472,6 +472,10 @@ private final class ServerSentEventStreamTaskBag: @unchecked Sendable {
     }
 }
 
+private struct CharacterSyncTaskKey: StorageKey {
+    typealias Value = Task<Void, Never>
+}
+
 private func makeServerSentEventStream<Value: Sendable>(
     messages: AsyncStream<Value>,
     heartbeatInterval: Duration = .seconds(25)
@@ -539,13 +543,29 @@ func publishCampaignUpdate(
     campaign: CampaignState,
     userStore: UserStore,
     eventHub: CampaignEventHub,
-    event: String = "campaign-updated"
+    event: String = "campaign-updated",
+    flushCharacterChanges: Bool = false
 ) async {
+    let characterRevisions = await userStore.pendingCharacterBroadcastRevisions(campaignName: campaign.name)
+    let isEncounterTransition = event == "encounter-start" || event == "encounter-resume"
+    if !characterRevisions.isEmpty && !flushCharacterChanges && !isEncounterTransition && event != "turn-changed" {
+        await userStore.queueCharacterBroadcastEvent(campaignName: campaign.name, event: event)
+        return
+    }
+    let pendingEvent = await userStore.pendingCharacterBroadcastEvent(campaignName: campaign.name)
     let snapshot = await campaignStreamSnapshot(campaign: campaign, userStore: userStore)
-        await eventHub.publish(
-            campaignID: campaign.id,
-            message: CampaignStreamMessage(event: event, snapshot: snapshot)
+    await eventHub.publish(
+        campaignID: campaign.id,
+        message: CampaignStreamMessage(event: event, snapshot: snapshot)
+    )
+    if !characterRevisions.isEmpty || pendingEvent?.event == event {
+        await userStore.markCharacterBroadcasted(
+            characterRevisions,
+            campaignName: campaign.name,
+            event: event,
+            eventSequence: pendingEvent?.event == event ? pendingEvent?.sequence : nil
         )
+    }
 }
 
 private func publishActiveCampaignUpdate(
@@ -610,6 +630,18 @@ func routes(
         tacticalPlacementStore: tacticalPlacementStore,
         tacticalEventHub: tacticalEventHub
     )
+
+    app.get("auth", "setup-availability") { req async throws -> OwnerSetupAvailabilityResponse in
+        let ownerExists = try await DatabasePersistence.serverOwner(on: req.db) != nil
+        let setupTokenIsConfigured = ProcessInfo.processInfo.environment["PLAYERTRACKER_OWNER_SETUP_TOKEN"]
+            .map { !$0.isEmpty } ?? false
+        let productionSetupIsAvailable = ServerRuntimeMode.current != .production
+            || req.application.environment == .testing
+            || setupTokenIsConfigured
+        return OwnerSetupAvailabilityResponse(
+            available: !ownerExists && productionSetupIsAvailable
+        )
+    }
 
     app.post("auth", "signup") { req async throws -> Response in
         let input = try req.content.decode(AuthSignupInput.self)
@@ -778,6 +810,12 @@ func routes(
     app.post("admin", "shutdown") { req async throws -> HTTPStatus in
         let user = try await requireServerOwnerSession(req)
         logConnection(req, action: "shutdown", identifier: user.email)
+        if let characterSyncTask = req.application.storage[CharacterSyncTaskKey.self] {
+            characterSyncTask.cancel()
+            await characterSyncTask.value
+            req.application.storage[CharacterSyncTaskKey.self] = nil
+        }
+        await userStore.persistQuietCharacters(force: true)
         Task.detached {
             await eventHub.shutdown()
             await activeCampaignEventHub.shutdown()
@@ -1116,6 +1154,9 @@ func routes(
         let _ = try await requireRefereeSession(req, campaignStore: campaignStore)
         logConnection(req, action: "clear-users")
         await userStore.clear()
+        if let campaign = await campaignStore.activeCampaign() {
+            await publishCampaignUpdate(campaign: campaign, userStore: userStore, eventHub: eventHub, event: "state-updated")
+        }
         return .ok
     }
 
@@ -1582,6 +1623,30 @@ func routes(
         let campaign = try await requireActiveCampaign(campaignStore)
         await publishCampaignUpdate(campaign: campaign, userStore: userStore, eventHub: eventHub)
         return updated
+    }
+
+    app.patch("characters", "stat-adjustment") { req async throws -> HTTPStatus in
+        let (campaign, session) = try await requireActiveCampaignMemberSession(req, campaignStore: campaignStore)
+        let input = try req.content.decode(StatAdjustmentInput.self)
+        let referee = try await isRefereeSession(session, in: campaign.id, on: req.db)
+        let library = await campaignStore.library()
+        try await userStore.adjustCharacterStat(
+            id: input.characterId,
+            statID: input.statId,
+            adjustment: input.adjustment,
+            campaignName: campaign.name,
+            sessionID: session.id,
+            isReferee: referee,
+            supportsTempHP: library.supportsTempHp == true,
+            allowNegativeHealth: library.allowNegativeHealth == true
+        )
+        await publishCampaignUpdate(
+            campaign: campaign,
+            userStore: userStore,
+            eventHub: eventHub,
+            event: "state-updated"
+        )
+        return .noContent
     }
 
     app.patch("characters", ":id", "rename") { req async throws -> HTTPStatus in
@@ -2146,5 +2211,32 @@ func routes(
 
     app.get("rulesets") { req async throws -> [RulesetSummary] in
         return RuleSetLibraryLoader.availableRulesets()
+    }
+
+    if app.storage[CharacterSyncTaskKey.self] == nil {
+        app.storage[CharacterSyncTaskKey.self] = Task {
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(1))
+                } catch {
+                    break
+                }
+                await userStore.persistQuietCharacters()
+                guard let campaign = await campaignStore.activeCampaign() else {
+                    continue
+                }
+                let revisions = await userStore.pendingCharacterBroadcastRevisions(campaignName: campaign.name)
+                let pendingEvent = await userStore.pendingCharacterBroadcastEvent(campaignName: campaign.name)
+                guard !revisions.isEmpty || pendingEvent != nil else { continue }
+                let event = pendingEvent?.event ?? "state-updated"
+                await publishCampaignUpdate(
+                    campaign: campaign,
+                    userStore: userStore,
+                    eventHub: eventHub,
+                    event: event,
+                    flushCharacterChanges: true
+                )
+            }
+        }
     }
 }

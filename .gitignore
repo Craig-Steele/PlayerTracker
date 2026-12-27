@@ -3,6 +3,8 @@
 
 .build/
 **/.build/
+.local-container-data/
+**/.local-container-data/
 .swiftpm/
 **/.swiftpm/
 .swiftmodule-cache/

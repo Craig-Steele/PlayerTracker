@@ -151,6 +151,7 @@ window.addEventListener('DOMContentLoaded', () => {
   let refreshToken = 0;
   let authRefreshToken = 0;
   let authUser = null;
+  let ownerSetupAvailable = false;
   let passwordFormOpen = false;
   let campaignEventSource = null;
   const defaultClaimTimeoutMinutes = 5;
@@ -298,6 +299,7 @@ window.addEventListener('DOMContentLoaded', () => {
     if (authSignupBtn) {
       authSignupBtn.disabled = Boolean(authUser);
       authSignupBtn.title = '';
+      authSignupBtn.classList.toggle('hidden', !ownerSetupAvailable);
     }
     if (authCredentials) {
       authCredentials.classList.toggle('hidden', Boolean(authUser));
@@ -861,6 +863,16 @@ window.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  async function refreshOwnerSetupAvailability() {
+    try {
+      const response = await fetchJson('/auth/setup-availability');
+      ownerSetupAvailable = response?.available === true;
+    } catch (_) {
+      ownerSetupAvailable = false;
+    }
+    updateAuthUi();
+  }
+
   async function refreshCampaignData() {
     if (!authUser) {
       clearCampaignState();
@@ -1241,7 +1253,7 @@ window.addEventListener('DOMContentLoaded', () => {
 
   if (authSignupBtn) {
     authSignupBtn.addEventListener('click', () => {
-      openSignupModal();
+      if (ownerSetupAvailable) openSignupModal();
     });
   }
 
@@ -1325,6 +1337,7 @@ window.addEventListener('DOMContentLoaded', () => {
   }
 
   updateAuthUi();
+  refreshOwnerSetupAvailability();
   refreshAll();
   syncCampaignEventStream();
   window.addEventListener('beforeunload', closeCampaignEventStream);
