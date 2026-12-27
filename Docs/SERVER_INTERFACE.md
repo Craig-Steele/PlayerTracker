@@ -39,6 +39,7 @@ Character mutations update the server's in-memory copy and advance its revision 
 | `POST /player/join` | `{displayName,inviteToken?}` | `{player:{id,campaignID,loginName,displayName,isReferee},campaign:CampaignState}`; sets player cookie. `inviteToken` is accepted in the DTO, though this route's handler does not consume it. |
 | `GET /player/session` | none | Player identity plus active campaign; refreshes claim activity. |
 | `PATCH /player/session` | `{displayName,inviteToken?}` | Player identity plus campaign; renames player and refreshes cookie. |
+| `POST /player/logout` | none | `200`; revokes the player session, releases the player's active campaign character claims, and clears the player cookie. |
 | `PATCH /me` | `{displayName,inviteToken?}` | `{id,campaignID,loginName,displayName,isReferee}`. |
 | `GET /me` | none | Same player identity projection. |
 | `GET /me/campaigns` | none | `CampaignSummary[]` for memberships. |
