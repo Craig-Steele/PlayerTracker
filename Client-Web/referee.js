@@ -1556,10 +1556,10 @@ window.addEventListener('DOMContentLoaded', () => {
    */
   function updateEncounterStateDisplay(round = 1) {
     if (roundIndicator) {
-      roundIndicator.textContent = `Round: ${round || 1}`;
+      roundIndicator.textContent = encounterState === 'rolling' ? 'Initiative' : `Round: ${round || 1}`;
       roundIndicator.classList.toggle('round-indicator-active', encounterState === 'active');
       roundIndicator.classList.toggle('round-indicator-suspended', encounterState === 'suspended');
-      roundIndicator.classList.toggle('round-indicator-new', encounterState !== 'active' && encounterState !== 'suspended');
+      roundIndicator.classList.toggle('round-indicator-new', encounterState === 'new');
     }
   }
 
@@ -3818,12 +3818,12 @@ window.addEventListener('DOMContentLoaded', () => {
    */
   async function savePartyTreasureItems(items, currency = undefined) {
     if (!activeCampaignId) return null;
-    const payload = { items };
+    const payload = { operations: buildInventoryListOperations(currentPartyTreasure, items) };
     if (currency !== undefined) {
       payload.currency = currency;
     }
     const res = await fetch('/campaign/party-treasure', {
-      method: 'PUT',
+      method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
     });
@@ -3840,6 +3840,44 @@ window.addEventListener('DOMContentLoaded', () => {
     updatePartyTreasureMoneySummary();
     updatePartyTreasureActionButtons();
     return updatedCampaign;
+  }
+
+  function buildInventoryListOperations(previousItems, nextItems) {
+    const previousById = new Map((Array.isArray(previousItems) ? previousItems : [])
+      .filter((item) => item?.id)
+      .map((item) => [item.id, item]));
+    const nextById = new Map((Array.isArray(nextItems) ? nextItems : [])
+      .filter((item) => item?.id)
+      .map((item) => [item.id, item]));
+    const operations = [];
+    for (const item of previousById.values()) {
+      if (!nextById.has(item.id)) operations.push({ action: 'remove', itemId: item.id });
+    }
+    for (const item of nextById.values()) {
+      const previous = previousById.get(item.id);
+      if (!previous || JSON.stringify(previous) !== JSON.stringify(item)) {
+        operations.push({ action: 'upsert', itemId: item.id, entry: item });
+      }
+    }
+    return operations;
+  }
+
+  async function saveRefereeInventoryItems(player, items) {
+    if (!activeCampaignId || !player?.id) return null;
+    const previousItems = Array.isArray(player.inventory) ? player.inventory : [];
+    const nextItems = Array.isArray(items) ? items : [];
+    const operations = buildInventoryListOperations(previousItems, nextItems);
+    if (!operations.length) return player;
+    const response = await fetch(
+      `/referee/campaigns/${encodeURIComponent(activeCampaignId)}/characters/${encodeURIComponent(player.id)}/inventory`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operations })
+      }
+    );
+    if (!response.ok) throw new Error(await responseErrorMessage(response));
+    return response.json();
   }
 
   /**
@@ -4398,11 +4436,7 @@ window.addEventListener('DOMContentLoaded', () => {
       moveContainedItems: false
     });
     try {
-      const nextPlayer = {
-        ...player,
-        inventory: items
-      };
-      const savedPlayer = await saveCharacterEntry(nextPlayer);
+      const savedPlayer = await saveRefereeInventoryItems(player, items);
       if (!savedPlayer) return;
       currentInventory = Array.isArray(savedPlayer.inventory) ? savedPlayer.inventory : items;
       buildInventoryFields(savedPlayer);
@@ -4473,11 +4507,7 @@ window.addEventListener('DOMContentLoaded', () => {
       if (!updatedCampaign) {
         return;
       }
-      const nextPlayer = {
-        ...player,
-        inventory: transfer.sourceItems
-      };
-      const savedPlayer = await saveCharacterEntry(nextPlayer);
+      const savedPlayer = await saveRefereeInventoryItems(player, transfer.sourceItems);
       if (!savedPlayer) {
         currentPartyTreasure = originalPartyTreasure;
         await savePartyTreasureItems(originalPartyTreasure);
@@ -4644,14 +4674,19 @@ window.addEventListener('DOMContentLoaded', () => {
     if (encounterStartBtn) {
       const isActive = encounterState === 'active';
       const isSuspended = encounterState === 'suspended';
-      encounterStartBtn.textContent = isSuspended ? '🟢 Resume Encounter' : '🟢 Start Encounter';
+      encounterStartBtn.textContent = isSuspended
+        ? '🟢 Resume Encounter'
+        : encounterState === 'rolling'
+          ? '▶️ Start Round'
+          : '🎲 Roll for Initiative';
       encounterStartBtn.disabled = isActive;
       encounterStartBtn.setAttribute('aria-disabled', isActive.toString());
     }
     if (encounterSuspendBtn) {
       const isSuspended = encounterState === 'suspended';
-      encounterSuspendBtn.disabled = isSuspended;
-      encounterSuspendBtn.setAttribute('aria-disabled', isSuspended.toString());
+      const cannotSuspend = isSuspended || encounterState === 'rolling';
+      encounterSuspendBtn.disabled = cannotSuspend;
+      encounterSuspendBtn.setAttribute('aria-disabled', cannotSuspend.toString());
     }
     if (encounterMapSetup) {
       if (encounterState !== 'new' && !encounterMapSetup.classList.contains('hidden')) {
@@ -5160,8 +5195,7 @@ window.addEventListener('DOMContentLoaded', () => {
     if (!player || !initiativeModalInput) return;
     const entered = initiativeModalInput.value.trim();
     if (!entered) {
-      player.initiative = null;
-      await saveCharacterEntry(player);
+      await saveCharacterInitiative(player, null);
       closeInitiativeEditor();
       return;
     }
@@ -5170,8 +5204,7 @@ window.addEventListener('DOMContentLoaded', () => {
       if (statusDiv) statusDiv.textContent = 'Initiative must be a valid number.';
       return;
     }
-    player.initiative = initiative;
-    await saveCharacterEntry(player);
+    await saveCharacterInitiative(player, initiative);
     closeInitiativeEditor();
   }
 
@@ -5923,8 +5956,7 @@ window.addEventListener('DOMContentLoaded', () => {
     if (entered === null) return;
     const trimmed = entered.trim();
     if (!trimmed) {
-      player.initiative = null;
-      await saveCharacterEntry(player);
+      await saveCharacterInitiative(player, null);
       return;
     }
     const initiative = Number(trimmed);
@@ -5932,8 +5964,7 @@ window.addEventListener('DOMContentLoaded', () => {
       if (statusDiv) statusDiv.textContent = 'Initiative must be a valid number.';
       return;
     }
-    player.initiative = initiative;
-    await saveCharacterEntry(player);
+    await saveCharacterInitiative(player, initiative);
   }
 
   /**
@@ -5946,9 +5977,8 @@ window.addEventListener('DOMContentLoaded', () => {
     if (player.useAppInitiativeRoll !== false) {
       const rolled = rollStandardDie(currentStandardDie, player.initiativeBonus);
       if (Number.isFinite(rolled)) {
-        player.initiative = rolled;
         skipRefresh = true;
-        await saveCharacterEntry(player);
+        await saveCharacterInitiative(player, rolled);
         return;
       }
     }
@@ -5962,9 +5992,8 @@ window.addEventListener('DOMContentLoaded', () => {
       if (statusDiv) statusDiv.textContent = 'Initiative must be a valid number.';
       return;
     }
-    player.initiative = initiative;
     skipRefresh = true;
-    await saveCharacterEntry(player);
+    await saveCharacterInitiative(player, initiative);
   }
 
   /**
@@ -6244,14 +6273,12 @@ window.addEventListener('DOMContentLoaded', () => {
       ownerName: current?.ownerName || 'Referee',
       name,
       statBlockId: current?.statBlockId || inferStatBlockIdFromStats(current?.stats) || null,
-      initiative: current?.initiative ?? null,
       useAppInitiativeRoll: true,
       initiativeBonus,
       stats: statsPayload,
       revealStats: current?.revealStats ?? false,
       isHidden: current?.isHidden,
-      revealOnTurn: current?.revealOnTurn,
-      conditions: Array.from(selectedConditions)
+      revealOnTurn: current?.revealOnTurn
     };
     if (currentCampaignName) {
       payload.campaignName = currentCampaignName;
@@ -6286,12 +6313,55 @@ window.addEventListener('DOMContentLoaded', () => {
         throw new Error('Server returned ' + res.status);
       }
       detailsDirty = false;
-      conditionsDirty = false;
       if (statusDiv) statusDiv.textContent = 'Character updated.';
       await loadState();
+      if (conditionsDirty) {
+        const conditionsSaved = await saveEditorConditions();
+        if (!conditionsSaved) return false;
+      }
       return true;
     } catch (err) {
       if (statusDiv) statusDiv.textContent = `Failed to update character: ${err.message}`;
+      return false;
+    }
+  }
+
+  async function saveEditorConditions() {
+    if (!selectedCharacterId) return false;
+    try {
+      const res = await fetch(`/characters/${encodeURIComponent(selectedCharacterId)}/conditions`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ conditions: Array.from(selectedConditions) })
+      });
+      if (!res.ok) {
+        if (res.status === 401 || res.status === 403) window.location.replace('/index.html');
+        throw new Error(`Server returned ${res.status}`);
+      }
+      conditionsDirty = false;
+      if (statusDiv) statusDiv.textContent = 'Conditions updated.';
+      await loadState();
+      return true;
+    } catch (err) {
+      if (statusDiv) statusDiv.textContent = `Failed to update conditions: ${err.message}`;
+      return false;
+    }
+  }
+
+  async function saveCharacterInitiative(player, initiative) {
+    if (!player?.id) return false;
+    try {
+      const res = await fetch(`/characters/${encodeURIComponent(player.id)}/initiative`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ initiative })
+      });
+      if (!res.ok) throw new Error(`Server returned ${res.status}`);
+      await loadState();
+      return true;
+    } catch (err) {
+      if (statusDiv) statusDiv.textContent = `Failed to update initiative: ${err.message}`;
+      await loadState();
       return false;
     }
   }
@@ -6366,10 +6436,11 @@ window.addEventListener('DOMContentLoaded', () => {
       if (statusDiv) statusDiv.textContent = 'Initiative bonus must be a valid number.';
       return;
     }
-    const groupInitiative = runAsGroup && encounterState === 'active'
+    const canRollGroupInitiative = encounterState === 'rolling' || encounterState === 'active';
+    const groupInitiative = runAsGroup && canRollGroupInitiative
       ? rollStandardDie(currentStandardDie, initiativeBonus)
       : null;
-    if (runAsGroup && encounterState === 'active' && groupInitiative == null) {
+    if (runAsGroup && canRollGroupInitiative && groupInitiative == null) {
       if (statusDiv) statusDiv.textContent = 'Unable to roll initiative for the group.';
       return;
     }
@@ -6526,14 +6597,12 @@ window.addEventListener('DOMContentLoaded', () => {
         ownerName: player.ownerName,
         name: player.name,
         statBlockId: player.statBlockId || inferStatBlockIdFromStats(player.stats) || null,
-        initiative: player.initiative,
         useAppInitiativeRoll: player.useAppInitiativeRoll,
         initiativeBonus: player.initiativeBonus,
         stats: Array.isArray(player.stats) ? player.stats : [],
         revealStats: player.revealStats,
         isHidden: player.isHidden,
-        revealOnTurn: player.revealOnTurn,
-        conditions: Array.isArray(player.conditions) ? player.conditions : []
+        revealOnTurn: player.revealOnTurn
       };
       if (currentCampaignName) {
         payload.campaignName = currentCampaignName;
@@ -6791,7 +6860,12 @@ window.addEventListener('DOMContentLoaded', () => {
   }
   if (encounterStartBtn) {
     encounterStartBtn.addEventListener('click', () => {
-      handleEncounterAction(encounterState === 'suspended' ? '/encounter/resume' : '/encounter/start');
+      const path = encounterState === 'suspended'
+        ? '/encounter/resume'
+        : encounterState === 'rolling'
+          ? '/encounter/activate'
+          : '/encounter/start';
+      handleEncounterAction(path);
     });
   }
   if (encounterSuspendBtn) {
@@ -6822,7 +6896,7 @@ window.addEventListener('DOMContentLoaded', () => {
   }
   if (detailsSaveBtn) {
     detailsSaveBtn.addEventListener('click', async () => {
-      const saved = await saveEditorCharacter();
+      const saved = await saveEditorConditions();
       if (saved) {
         setDetailsPanelOpen(false);
       }

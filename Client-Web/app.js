@@ -1440,7 +1440,7 @@ const preferPlayerView = viewMode === 'player' || playerPath;
     if (!rollInitiativeAllBtn) return;
     const canRollInitiative =
       !displayOnly &&
-      encounterState === 'active' &&
+      (encounterState === 'rolling' || encounterState === 'active') &&
       myCharacters.some((character) => needsInitiativeAction(character));
     rollInitiativeAllBtn.classList.toggle('hidden', !canRollInitiative);
     rollInitiativeAllBtn.disabled = !canRollInitiative;
@@ -2371,12 +2371,14 @@ const preferPlayerView = viewMode === 'player' || playerPath;
 
   async function savePartyTreasureItems(items, currency = undefined) {
     if (!currentCampaignId) return null;
-    const payload = { items };
+    const payload = {
+      operations: buildInventoryListOperations(currentPartyTreasure, items)
+    };
     if (currency !== undefined) {
       payload.currency = currency;
     }
     const res = await fetch('/campaign/party-treasure', {
-      method: 'PUT',
+      method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
     });
@@ -3239,6 +3241,26 @@ const preferPlayerView = viewMode === 'player' || playerPath;
     }, rowData.containerId || rawEntry.containerId || null, rowData.isContainer ?? rawEntry.isContainer);
   }
 
+  function buildInventoryListOperations(previousItems, nextItems) {
+    const previousById = new Map((Array.isArray(previousItems) ? previousItems : [])
+      .filter((item) => item?.id)
+      .map((item) => [item.id, item]));
+    const nextById = new Map((Array.isArray(nextItems) ? nextItems : [])
+      .filter((item) => item?.id)
+      .map((item) => [item.id, item]));
+    const operations = [];
+    for (const item of previousById.values()) {
+      if (!nextById.has(item.id)) operations.push({ action: 'remove', itemId: item.id });
+    }
+    for (const item of nextById.values()) {
+      const previous = previousById.get(item.id);
+      if (!previous || JSON.stringify(previous) !== JSON.stringify(item)) {
+        operations.push({ action: 'upsert', itemId: item.id, entry: item });
+      }
+    }
+    return operations;
+  }
+
   async function saveInventoryItems(items) {
     if (!inventoryEditorCharacterId) return null;
     const character = myCharacters.find((entry) => entry.id === inventoryEditorCharacterId);
@@ -3246,11 +3268,28 @@ const preferPlayerView = viewMode === 'player' || playerPath;
       closeInventoryEditor();
       return null;
     }
-    character.inventory = Array.isArray(items) ? items : [];
-    const savedCharacter = await saveCharacterEntry(character);
-    if (!savedCharacter) {
-      return null;
+    const previousInventory = Array.isArray(character.inventory) ? character.inventory : [];
+    const nextInventory = Array.isArray(items) ? items : [];
+    const operations = buildInventoryListOperations(previousInventory, nextInventory);
+    if (!operations.length) return character;
+    if (!currentCampaignId) throw new Error('No active campaign selected.');
+    await ensurePlayerSessionId();
+    const response = await fetch(
+      `/campaigns/${encodeURIComponent(currentCampaignId)}/me/characters/${encodeURIComponent(character.id)}/inventory`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operations })
+      }
+    );
+    if (!response.ok) {
+      throw new Error(await responseErrorMessage(response));
     }
+    const savedCharacter = await response.json();
+    upsertMyCharacter(savedCharacter);
+    updateDraftForCharacter(savedCharacter);
+    lastStateJson = null;
+    await loadState();
     currentInventory = Array.isArray(savedCharacter.inventory) ? savedCharacter.inventory : character.inventory;
     return savedCharacter;
   }
@@ -3688,17 +3727,17 @@ const preferPlayerView = viewMode === 'player' || playerPath;
   function updateEncounterStateDisplay(round = 1, currentTurnPlayer = null) {
     const encounterText = formatEncounterStateText(encounterState, round, currentTurnPlayer);
     if (roundIndicator) {
-      roundIndicator.textContent = `Round: ${round || 1}`;
+      roundIndicator.textContent = encounterState === 'rolling' ? 'Initiative' : `Round: ${round || 1}`;
       roundIndicator.classList.toggle('round-indicator-active', encounterState === 'active');
       roundIndicator.classList.toggle('round-indicator-suspended', encounterState === 'suspended');
-      roundIndicator.classList.toggle('round-indicator-new', encounterState !== 'active' && encounterState !== 'suspended');
+      roundIndicator.classList.toggle('round-indicator-new', encounterState === 'new');
     }
     if (displayEncounterState) {
       displayEncounterState.classList.remove('player-encounter-state-mine');
       displayEncounterState.textContent = encounterText;
     }
     if (displayOnly) {
-      const overlayVisible = encounterState !== 'active';
+      const overlayVisible = encounterState === 'new' || encounterState === 'suspended';
       document.body.classList.toggle('display-qr-overlay-visible', overlayVisible);
       const qrOverlay = document.getElementById('display-qr-overlay');
       if (qrOverlay) {
@@ -4373,15 +4412,12 @@ const preferPlayerView = viewMode === 'player' || playerPath;
         name: character.name,
         tokenDescription: character.tokenDescription || null,
         statBlockId: character.statBlockId || inferCharacterStatBlockIdFromStats(character.stats) || null,
-        initiative: character.initiative,
         stats: Array.isArray(character.stats) ? character.stats : [],
         currency: Array.isArray(character.currency) ? character.currency : null,
-        inventory: Array.isArray(character.inventory) ? character.inventory : null,
         revealStats: character.revealStats,
         autoSkipTurn: character.autoSkipTurn,
         useAppInitiativeRoll: character.useAppInitiativeRoll,
-        initiativeBonus: character.initiativeBonus,
-        conditions: Array.isArray(character.conditions) ? character.conditions : []
+        initiativeBonus: character.initiativeBonus
       };
       if (currentCampaignName) {
         payload.campaignName = currentCampaignName;
@@ -4428,6 +4464,28 @@ const preferPlayerView = viewMode === 'player' || playerPath;
   async function editCharacterInitiative(character) {
     if (!character) return;
     openInitiativeEditor(character);
+  }
+
+  async function saveCharacterInitiative(character, initiative) {
+    if (!character?.id) return false;
+    try {
+      await ensurePlayerSessionId();
+      const res = await fetch(`/characters/${encodeURIComponent(character.id)}/initiative`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ initiative })
+      });
+      if (!res.ok) throw new Error(await responseErrorMessage(res));
+      const savedCharacter = await res.json();
+      upsertMyCharacter(savedCharacter);
+      lastStateJson = null;
+      await loadState();
+      return true;
+    } catch (err) {
+      if (statusDiv) statusDiv.textContent = `Failed to update initiative: ${err.message}`;
+      await loadState();
+      return false;
+    }
   }
 
   async function deleteMyCharacter(character) {
@@ -5497,7 +5555,7 @@ function getOwnerName() {
   function needsInitiativeAction(character) {
     return (
       Boolean(character) &&
-      encounterState === 'active' &&
+      (encounterState === 'rolling' || encounterState === 'active') &&
       (character.initiative === null || character.initiative === undefined)
     );
   }
@@ -5508,8 +5566,7 @@ function getOwnerName() {
     if (character.useAppInitiativeRoll !== false) {
       const rolled = rollStandardDie(currentStandardDie, character.initiativeBonus);
       if (Number.isFinite(rolled)) {
-        character.initiative = rolled;
-        await saveCharacterEntry(character);
+        await saveCharacterInitiative(character, rolled);
         return;
       }
     }
@@ -5523,12 +5580,11 @@ function getOwnerName() {
       statusDiv.textContent = 'Initiative must be a valid number.';
       return;
     }
-    character.initiative = initiative;
-    await saveCharacterEntry(character);
+    await saveCharacterInitiative(character, initiative);
   }
 
   async function handleRollInitiativeForAllCharacters() {
-    if (displayOnly || encounterState !== 'active') return;
+    if (displayOnly || (encounterState !== 'rolling' && encounterState !== 'active')) return;
     const charactersToRoll = myCharacters.filter((character) => needsInitiativeAction(character));
     for (const character of charactersToRoll) {
       await handleInitiativeAction(character);
@@ -6751,7 +6807,6 @@ function getOwnerName() {
       statusDiv.textContent = err.message;
       return false;
     }
-    const initiative = selectedCharacter ? selectedCharacter.initiative : null;
     const initiativeBonusRaw = initiativeBonusInput ? initiativeBonusInput.value.trim() : '0';
     const initiativeBonus = initiativeBonusRaw === '' ? 0 : Number(initiativeBonusRaw);
     if (!Number.isFinite(initiativeBonus)) {
@@ -6763,15 +6818,12 @@ function getOwnerName() {
       ownerName,
       name,
       tokenDescription: tokenDescriptionInput ? tokenDescriptionInput.value.trim() || null : null,
-      initiative,
       stats,
       currency: Array.isArray(selectedCharacter?.currency) ? selectedCharacter.currency : null,
-      inventory: Array.isArray(selectedCharacter?.inventory) ? selectedCharacter.inventory : null,
       revealStats: revealStatsInput ? revealStatsInput.checked : null,
       autoSkipTurn: autoSkipTurnInput ? autoSkipTurnInput.checked : null,
       useAppInitiativeRoll: useAppInitiativeRollInput ? useAppInitiativeRollInput.checked : true,
-      initiativeBonus,
-      conditions: Array.isArray(selectedCharacter?.conditions) ? selectedCharacter.conditions : []
+      initiativeBonus
     };
     const savedCharacter = await persistCharacterPayload(payload, {
       showStatus,
@@ -6792,25 +6844,25 @@ function getOwnerName() {
       return false;
     }
     const conditionList = Array.from(selectedConditions);
-    const payload = {
-      id: selectedCharacterId,
-      ownerName,
-      name: selectedCharacter.name,
-      initiative: selectedCharacter.initiative,
-      stats: Array.isArray(selectedCharacter.stats) ? selectedCharacter.stats : [],
-      currency: Array.isArray(selectedCharacter.currency) ? selectedCharacter.currency : null,
-      inventory: Array.isArray(selectedCharacter.inventory) ? selectedCharacter.inventory : null,
-      revealStats: selectedCharacter.revealStats,
-      autoSkipTurn: selectedCharacter.autoSkipTurn,
-      useAppInitiativeRoll: selectedCharacter.useAppInitiativeRoll,
-      initiativeBonus: selectedCharacter.initiativeBonus,
-      conditions: conditionList
-    };
-    const savedCharacter = await persistCharacterPayload(payload, {
-      showStatus,
-      successMessage: `Saved ${selectedCharacter.name} — ${conditionList.length} condition${conditionList.length === 1 ? '' : 's'}.`
-    });
-    if (!savedCharacter) return false;
+    if (showStatus) statusDiv.textContent = 'Saving...';
+    try {
+      await ensurePlayerSessionId();
+      const res = await fetch(`/characters/${encodeURIComponent(selectedCharacterId)}/conditions`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ conditions: conditionList })
+      });
+      if (!res.ok) throw new Error(await responseErrorMessage(res));
+      const savedCharacter = await res.json();
+      upsertMyCharacter(savedCharacter);
+      lastStateJson = null;
+      if (showStatus) statusDiv.textContent = `Saved ${selectedCharacter.name} — ${conditionList.length} condition${conditionList.length === 1 ? '' : 's'}.`;
+      await loadState();
+    } catch (err) {
+      if (showStatus) statusDiv.textContent = `Failed to save conditions: ${err.message}`;
+      await loadState();
+      return false;
+    }
     conditionsDirty = false;
     lastConditionsSignatureFromState = conditionsSignature(conditionList);
     return true;
@@ -7057,8 +7109,7 @@ function getOwnerName() {
     const raw = clearValue || !initiativeEditorInput ? '' : initiativeEditorInput.value;
     const trimmed = raw.trim();
     if (!trimmed) {
-      character.initiative = null;
-      await saveCharacterEntry(character);
+      await saveCharacterInitiative(character, null);
       closeInitiativeEditor();
       return;
     }
@@ -7073,8 +7124,7 @@ function getOwnerName() {
       return;
     }
 
-    character.initiative = initiative;
-    await saveCharacterEntry(character);
+    await saveCharacterInitiative(character, initiative);
     closeInitiativeEditor();
   }
 

@@ -49,6 +49,9 @@
     if (encounterState === 'active') {
       return currentTurnLabel ? `Round ${round}: ${currentTurnLabel}` : `Round ${round}`;
     }
+    if (encounterState === 'rolling') {
+      return 'Initiative: Roll now';
+    }
     if (encounterState === 'suspended') {
       return 'Encounter: Suspended';
     }

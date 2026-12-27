@@ -91,7 +91,9 @@ Goal: catch DTO and HTTP behavior regressions that actor tests miss.
 - `GET /state` respects player versus referee visibility.
 - `GET /campaign/events` snapshots the current active campaign and publishes active-campaign changes.
 - `GET /campaigns/:campaignId/events` streams campaign-scoped updates for authorized members.
-- `POST /encounter/start` rolls unset referee initiatives and activates the encounter.
+- `POST /encounter/start` enters initiative rolling and auto-rolls unset referee initiatives.
+- Initiative auto-activates the encounter once every participating character has a value; referee force-activation rolls unset app-roll characters but leaves manual-only characters unrolled.
+- A higher late initiative replaces the selected first turn only until that first turn is completed.
 - `POST /turn-complete` rejects inactive encounters.
 - `POST /campaign` updates campaign name and ruleset.
 

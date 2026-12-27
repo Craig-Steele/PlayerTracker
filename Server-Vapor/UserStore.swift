@@ -143,10 +143,23 @@ actor UserStore {
             stored.persistenceInFlightRevision = revision
             storage[id] = stored
             do {
-                try await performDatabaseAction {
+                let didPersist = try await performDatabaseAction {
+                    guard let current = storage[id],
+                          current.revision == revision,
+                          current.persistedRevision < revision else {
+                        return false
+                    }
                     try await DatabasePersistence.persistCharacter(character, campaignID: campaignID, on: database)
+                    return true
                 }
                 guard var latest = storage[id] else { continue }
+                guard didPersist else {
+                    if latest.persistenceInFlightRevision == revision {
+                        latest.persistenceInFlightRevision = nil
+                    }
+                    storage[id] = latest
+                    continue
+                }
                 latest.persistedRevision = max(latest.persistedRevision, revision)
                 if latest.persistenceInFlightRevision == revision {
                     latest.persistenceInFlightRevision = nil
@@ -358,10 +371,22 @@ actor UserStore {
         return roll + bonus
     }
 
-    func autoRollUnsetInitiativeForReferee(campaignName: String, standardDie: String?) async {
+    func autoRollUnsetInitiativeForReferee(campaignName: String, standardDie: String?) {
+        autoRollUnsetInitiative(campaignName: campaignName, standardDie: standardDie, refereeOnly: true)
+    }
+
+    private func autoRollUnsetInitiativeForAll(campaignName: String, standardDie: String?) {
+        autoRollUnsetInitiative(campaignName: campaignName, standardDie: standardDie, refereeOnly: false)
+    }
+
+    private func autoRollUnsetInitiative(
+        campaignName: String,
+        standardDie: String?,
+        refereeOnly: Bool
+    ) {
         let candidates = storage.values.filter {
             $0.campaignName == campaignName &&
-            $0.isReferee &&
+            (!refereeOnly || $0.isReferee) &&
             $0.initiative == nil &&
             $0.useAppInitiativeRoll
         }
@@ -371,7 +396,7 @@ actor UserStore {
                 guard processedGroupIds.insert(groupId).inserted else { continue }
                 let groupMembers = storage.values.filter {
                     $0.campaignName == campaignName &&
-                    $0.isReferee &&
+                    (!refereeOnly || $0.isReferee) &&
                     $0.initiativeGroupId == groupId &&
                     $0.initiative == nil &&
                     $0.useAppInitiativeRoll
@@ -532,6 +557,7 @@ actor UserStore {
             state.claimedAt = Date()
         }
         storeCharacter(state)
+        reselectFirstTurnIfOpen(campaignName: campaignName)
         return view(from: state)
     }
 
@@ -680,9 +706,86 @@ actor UserStore {
         storage[id]?.character
     }
 
-    func replaceCharacterState(_ state: CharacterState) async throws -> PlayerView {
+    func replaceCharacterState(_ state: CharacterState, isPersisted: Bool = false) async throws -> PlayerView {
         storeCharacter(state)
+        if isPersisted, var stored = storage[state.id] {
+            stored.persistedRevision = stored.revision
+            storage[state.id] = stored
+        }
         return view(from: state)
+    }
+
+    func performDatabaseActionAndReplaceCharacterState(
+        _ state: CharacterState,
+        action: () async throws -> Void
+    ) async throws -> PlayerView {
+        try await performDatabaseAction {
+            try await action()
+            storeCharacter(state)
+            if var stored = storage[state.id] {
+                stored.persistedRevision = stored.revision
+                storage[state.id] = stored
+            }
+            return view(from: storage[state.id]?.character ?? state)
+        }
+    }
+
+    func applyInventoryOperations(
+        id: UUID,
+        campaignName: String,
+        operations: [InventoryListOperation]
+    ) throws -> PlayerView {
+        guard let stored = storage[id], stored.campaignName == campaignName else {
+            throw Abort(.notFound, reason: "Character not found.")
+        }
+        var inventory = stored.inventory
+        for operation in operations {
+            switch operation.action {
+            case "upsert":
+                guard let entry = operation.entry, let itemID = entry.id,
+                      operation.itemId == nil || operation.itemId == itemID else {
+                    throw Abort(.badRequest, reason: "An upsert operation requires an item entry with a matching id.")
+                }
+                let name = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else {
+                    throw Abort(.badRequest, reason: "Inventory item name is required.")
+                }
+                let normalized = InventoryEntry(
+                    id: itemID,
+                    name: name,
+                    quantity: max(1, entry.quantity),
+                    value: entry.value,
+                    weight: entry.weight,
+                    url: normalizedInventoryText(entry.url),
+                    category: normalizedInventoryText(entry.category),
+                    containerId: entry.containerId,
+                    isContainer: entry.isContainer
+                )
+                if let index = inventory.firstIndex(where: { $0.id == itemID }) {
+                    inventory[index] = normalized
+                } else {
+                    inventory.append(normalized)
+                }
+            case "remove":
+                guard let itemID = operation.itemId else {
+                    throw Abort(.badRequest, reason: "A remove operation requires an item id.")
+                }
+                inventory.removeAll { $0.id == itemID }
+            default:
+                throw Abort(.badRequest, reason: "Inventory operation must be 'upsert' or 'remove'.")
+            }
+        }
+        var updated = stored.character
+        updated.inventory = inventory
+        storeCharacter(updated)
+        return view(from: storage[id]!.character)
+    }
+
+    private func normalizedInventoryText(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
     }
 
     func adjustCharacterStat(
@@ -731,6 +834,98 @@ actor UserStore {
         }
         state.stats[statID] = stat
         storeCharacter(state.character)
+    }
+
+    func setCharacterInitiative(
+        id: UUID,
+        initiative: Double?,
+        campaignName: String,
+        sessionID: UUID,
+        isReferee: Bool
+    ) async throws -> (character: PlayerView, currentTurnChanged: Bool) {
+        guard var state = storage[id], state.campaignName == campaignName else {
+            throw Abort(.notFound, reason: "Character not found.")
+        }
+        guard isReferee || state.ownerId == sessionID || state.claimedSessionId == sessionID else {
+            throw Abort(.forbidden, reason: "Character is not controlled by the current session.")
+        }
+        state.initiative = initiative
+        storeCharacter(state.character)
+        let currentTurnChanged = reselectFirstTurnIfOpen(campaignName: campaignName)
+        return (view(from: storage[id]!.character), currentTurnChanged)
+    }
+
+    func beginInitiativePhase(campaignName: String, standardDie: String?) -> EncounterState {
+        currentEncounterState = .rolling
+        resetTurnState(campaignName: campaignName)
+        autoRollUnsetInitiativeForReferee(campaignName: campaignName, standardDie: standardDie)
+        if allInitiativesAreSet(campaignName: campaignName) {
+            currentEncounterState = .active
+            resetTurnState(campaignName: campaignName)
+        }
+        return currentEncounterState
+    }
+
+    func completeInitiativePhaseIfReady(campaignName: String) -> Bool {
+        guard currentEncounterState == .rolling,
+              allInitiativesAreSet(campaignName: campaignName) else {
+            return false
+        }
+        currentEncounterState = .active
+        resetTurnState(campaignName: campaignName)
+        return true
+    }
+
+    func forceActivateEncounter(campaignName: String, standardDie: String?) {
+        autoRollUnsetInitiativeForAll(campaignName: campaignName, standardDie: standardDie)
+        currentEncounterState = .active
+        resetTurnState(campaignName: campaignName)
+    }
+
+    private func allInitiativesAreSet(campaignName: String) -> Bool {
+        initiativeParticipants(campaignName: campaignName).allSatisfy { $0.initiative != nil }
+    }
+
+    private func initiativeParticipants(campaignName: String) -> [CharacterState] {
+        sortedStates(
+            campaignName: campaignName,
+            includeHidden: false,
+            includeRevealOnTurn: true
+        )
+    }
+
+    @discardableResult
+    private func reselectFirstTurnIfOpen(campaignName: String) -> Bool {
+        var turnState = turnState(for: campaignName)
+        guard currentEncounterState == .active,
+              turnState.roundIndex == 1,
+              turnState.turnIndex == 0,
+              let first = visibleTurnCandidates(campaignName: campaignName).first else {
+            return false
+        }
+        let didChange = turnState.currentTurnID != first.id
+        turnState.currentTurnID = first.id
+        turnState.turnIndex = 0
+        saveTurnState(turnState, for: campaignName)
+        return didChange
+    }
+
+    func setCharacterConditions(
+        id: UUID,
+        conditions: Set<String>,
+        campaignName: String,
+        sessionID: UUID,
+        isReferee: Bool
+    ) async throws -> PlayerView {
+        guard var state = storage[id], state.campaignName == campaignName else {
+            throw Abort(.notFound, reason: "Character not found.")
+        }
+        guard isReferee || state.ownerId == sessionID || state.claimedSessionId == sessionID else {
+            throw Abort(.forbidden, reason: "Character is not controlled by the current session.")
+        }
+        state.conditions = conditions
+        storeCharacter(state.character)
+        return view(from: storage[id]!.character)
     }
 
     func renameOwner(ownerId: UUID, newName: String, campaignName: String) async {
@@ -1174,12 +1369,14 @@ actor UserStore {
                 updated.initiative = Double(roll)
                 storeCharacter(updated)
             }
+            reselectFirstTurnIfOpen(campaignName: state.campaignName)
             guard let updatedState = storage[id] else { return view(from: state.character) }
             return view(from: updatedState.character)
         }
 
         state.initiative = Double(roll)
         storeCharacter(state.character)
+        reselectFirstTurnIfOpen(campaignName: state.campaignName)
         return view(from: state.character)
     }
 
@@ -1208,6 +1405,27 @@ actor UserStore {
             }
             return GameState(
                 round: turnState.roundIndex,
+                encounterState: encounterState,
+                currentTurnId: nil,
+                currentTurnName: nil,
+                players: players
+            )
+        }
+
+        if encounterState == .rolling {
+            turnState.roundIndex = 1
+            turnState.turnIndex = 0
+            turnState.currentTurnID = nil
+            saveTurnState(turnState, for: campaignName)
+            if campaignName == currentCampaignName {
+                do {
+                    try await persistConfiguredCampaignEncounter(currentTurnID: nil)
+                } catch {
+                    print("Failed to persist initiative phase state:", error)
+                }
+            }
+            return GameState(
+                round: 1,
                 encounterState: encounterState,
                 currentTurnId: nil,
                 currentTurnName: nil,

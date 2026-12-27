@@ -232,6 +232,7 @@ struct CreatureLibraryImportResponse: Content {
 
 enum EncounterState: String, Content, Codable {
     case new = "new"
+    case rolling = "rolling"
     case active = "active"
     case suspended = "suspended"
 }
@@ -379,6 +380,28 @@ struct PartyTreasureUpdateInput: Content {
 
     init(items: [InventoryEntry], currency: [CurrencyAmount]? = nil) {
         self.items = items
+        self.currency = currency
+    }
+}
+
+struct InventoryListOperation: Content {
+    let action: String
+    let itemId: UUID?
+    let entry: InventoryEntry?
+
+    init(action: String, itemId: UUID? = nil, entry: InventoryEntry? = nil) {
+        self.action = action
+        self.itemId = itemId
+        self.entry = entry
+    }
+}
+
+struct InventoryListUpdateInput: Content {
+    let operations: [InventoryListOperation]
+    let currency: [CurrencyAmount]?
+
+    init(operations: [InventoryListOperation], currency: [CurrencyAmount]? = nil) {
+        self.operations = operations
         self.currency = currency
     }
 }
@@ -572,6 +595,14 @@ struct CharacterVisibilityInput: Content {
 
 struct CharacterRenameInput: Content {
     let name: String
+}
+
+struct CharacterInitiativeInput: Content {
+    let initiative: Double?
+}
+
+struct CharacterConditionsInput: Content {
+    let conditions: [String]
 }
 
 struct StatAdjustmentInput: Content {

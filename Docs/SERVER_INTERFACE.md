@@ -8,6 +8,7 @@ This document describes the HTTP interface currently registered by `Server-Vapor
 - Browser clients authenticate with HTTP-only cookies: owner/admin routes use the owner session; player routes use the player session. Role checks vary by route and are called out below.
 - `CharacterInput` fields: `id?`, `campaignName?`, `ownerName`, `name`, `tokenDescription?`, `referenceUrl?`, `statBlockId?`, `initiative?`, `initiativeGroupId?`, `initiativeGroupIndex?`, `stats?: [{key,current,max}]`, `currency?: [{unitId,amount}]`, `inventory?: [{id?,name,quantity,value,weight,url?,category?,containerId?,isContainer}]`, `revealStats?`, `autoSkipTurn?`, `useAppInitiativeRoll?`, `initiativeBonus?`, `isHidden?`, `revealOnTurn?`, `conditions?: [string]`.
 - `PlayerView` is the character response projection: identity/owner/claim fields, name and token details, initiative/group, stats, currency, inventory, visibility and turn options, conditions, `isReferee`, and `isClaimable`.
+- `InventoryListOperation` uses `{action:"upsert",itemId,entry:InventoryEntry}` or `{action:"remove",itemId}`. Upsert replaces or adds only that entry; remove is idempotent when the entry is already absent.
 - `CampaignState`: `id,name,rulesetId,rulesetLabel,encounterState,claimTimeoutMinutes,isInviteOnly,userdataFiles,enabledRulesetIds,partyTreasure,currency,selectedMapID`.
 - `GameState`: `round,encounterState,currentTurnId,currentTurnName,players: PlayerView[]`.
 - For validation/auth failures, Vapor returns an HTTP error (often with a `reason` string); successful response types below describe the normal result.
@@ -66,7 +67,8 @@ Character mutations update the server's in-memory copy and advance its revision 
 | `POST /turn-complete` | none | Updated `GameState`; advances turn. |
 | `POST /turn-set/:id` | none | Updated `GameState`; sets current turn by character UUID. |
 | `POST /encounter/new` | none | Updated `GameState`; resets encounter. |
-| `POST /encounter/start` | none | Updated `GameState`; starts encounter. |
+| `POST /encounter/start` | none | Updated `GameState`; enters initiative rolling and auto-rolls unset referee characters with app rolls enabled. Automatically activates if every participating character already has initiative. |
+| `POST /encounter/activate` | none | Updated `GameState`; referee force-starts round one, auto-rolling unset characters with app rolls enabled and leaving manual-only characters unrolled. |
 | `POST /encounter/resume` | none | Updated `GameState`; resumes encounter. |
 | `POST /encounter/suspend` | none | Updated `GameState`; suspends encounter. |
 | `GET /players/:owner/characters` | none | `PlayerView[]` for owner UUID in the active campaign. |
@@ -75,14 +77,18 @@ Character mutations update the server's in-memory copy and advance its revision 
 | `GET /campaigns/:campaignId/characters` | none | All campaign `PlayerView[]`; referee only. |
 | `POST /campaigns/:campaignId/me/characters` | `CharacterInput` | Created/updated `PlayerView`; creates a character or updates by supplied ID. |
 | `PATCH /campaigns/:campaignId/me/characters/:id` | `CharacterInput` | Updated `PlayerView`; character must be owned by current session. |
+| `PATCH /campaigns/:campaignId/me/characters/:id/inventory` | `{operations:[{action:"upsert",itemId,entry}|{action:"remove",itemId}]}` | Updated `PlayerView`; applies only changed inventory entries for a character owned by the current player. |
 | `POST /campaigns/:campaignId/me/characters/:id/claim` | none | Claimed `PlayerView`. |
 | `POST /campaigns/:campaignId/me/characters/:id/release` | none | Released `PlayerView`. |
 | `DELETE /campaigns/:campaignId/me/characters/:id` | none | `200`; deletes owned character. |
 | `POST /referee/campaigns/:campaignId/characters/:id/claim` | none | Claimed `PlayerView`; referee. |
 | `POST /referee/campaigns/:campaignId/characters/:id/release` | none | Released `PlayerView`; referee. |
 | `POST /referee/campaigns/:campaignId/characters/:id/release-to-pool` | none | Claimable `PlayerView`; referee. |
+| `PATCH /referee/campaigns/:campaignId/characters/:id/inventory` | `{operations:[InventoryListOperation]}` | Updated `PlayerView`; referee applies item-level inventory mutations. |
 | `PATCH /characters/:id/visibility` | `{isHidden?,revealOnTurn?}` | Updated `PlayerView`; referee. |
 | `PATCH /characters/stat-adjustment` | `{characterId,statId,adjustment}` | `204`; active campaign member may adjust a controlled character, referee may adjust any campaign character. Applies the signed delta to the current server-side stat value and broadcasts state. |
+| `PATCH /characters/:id/initiative` | `{initiative:number|null}` | Updated `PlayerView`; active campaign member may update a controlled character, referee may update any campaign character. `null` clears initiative. Broadcasts state. |
+| `PATCH /characters/:id/conditions` | `{conditions:string[]}` | Updated `PlayerView`; active campaign member may update a controlled character, referee may update any campaign character. Replaces only that character's conditions and broadcasts state. |
 | `PATCH /characters/:id/rename` | `{name}` | `200`; referee. |
 | `DELETE /characters/:id` | none | `200`; referee. |
 | `POST /conditions` | `{name,conditions:[string]}` | `200`; referee sets conditions for the named character(s). |
@@ -95,7 +101,8 @@ Character mutations update the server's in-memory copy and advance its revision 
 | Method and path | Request | Response / access |
 |---|---|---|
 | `PUT /campaign/party-treasure` | `{items:InventoryEntry[],currency?:CurrencyAmount[]}` | Updated `CampaignState`; active participant. Replaces shared treasure list; currency is optional. |
-| `POST /campaign/party-treasure/claim` | `{characterId,itemId,quantity?}` | Updated `CampaignState`; adds requested stock to character inventory and removes it from party treasure. |
+| `PATCH /campaign/party-treasure` | `{operations:[{action:"upsert",itemId,entry}|{action:"remove",itemId}],currency?:CurrencyAmount[]}` | Updated `CampaignState`; applies item-level changes to shared treasure. Optional currency replaces party currency. |
+| `POST /campaign/party-treasure/claim` | `{characterId,itemId,quantity?}` | Updated `CampaignState`; adds requested stock to character inventory and removes it from party treasure in one database transaction. Concurrent claims are serialized and insufficient remaining stock returns `409`. |
 | `GET /conditions-library` | none | Active `RuleSetLibrary`. |
 | `GET /rulesets` | none | `RulesetSummary[]`. |
 | `GET /creature-library?rulesetId=&query=&limit=` | none; limit defaults to 50 | `CreatureLibraryResponse {rulesetId,rulesetLabel,query,totalMatches,hasMore,creatures}`. Ruleset must be enabled. |
@@ -139,9 +146,9 @@ Character mutations update the server's in-memory copy and advance its revision 
 
 These are the strongest current over-payload or coarse-update cases:
 
-1. **General character edits still use a full `CharacterInput`.** Creation and full editor saves still send stats, currency, inventory, conditions, initiative, visibility, and settings together. Health/stat adjustment buttons now use `PATCH /characters/stat-adjustment` with only `{characterId,statId,adjustment}`, so those incremental changes no longer replace unrelated character fields. The full character endpoints remain broad and can still overwrite concurrent edits from stale forms.
+1. **General character edits still use a `CharacterInput`.** Creation and detail saves still send stats, currency, visibility, and settings together. Health/stat adjustment buttons use `PATCH /characters/stat-adjustment`; initiative and condition edits use focused PATCH routes; inventory editors use the player/referee inventory routes with per-entry operations. General detail saves omit inventory, initiative, and conditions, so these focused fields are not overwritten by stale detail forms. Stats, currency, visibility, and settings can still be overwritten by concurrent broad detail saves.
 
-2. **Party treasure edits replace the complete list.** `PUT /campaign/party-treasure` sends every `InventoryEntry`, even when changing one quantity/name or only currency. This may be reasonable for a dedicated editor save, but is over-broad for small edits and can overwrite another client's intervening change. Add item-level create/update/delete or quantity-adjust operations and a currency-only endpoint, ideally with a revision precondition.
+2. **Party treasure still has a broad compatibility route.** `PUT /campaign/party-treasure` replaces the complete list. The web client now uses `PATCH /campaign/party-treasure` with item-level upsert/remove operations for edits. Claims serialize against those mutations and persist treasure removal plus character inventory addition in one database transaction. A currency-only endpoint and revision preconditions could further narrow or protect edits.
 
 3. **Campaign metadata update requires `name` and `rulesetId` even for a settings change.** `PATCH /campaigns/:campaignId` also changes claim timeout, invite-only setting, and referee IDs. Since the ruleset is immutable after creation, requiring and resending it is redundant; independently changing one setting should not need a stale full metadata form. Use optional patch fields with clear omission semantics.
 

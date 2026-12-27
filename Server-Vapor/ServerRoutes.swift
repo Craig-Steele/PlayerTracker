@@ -337,68 +337,6 @@ private func normalizeTreasureEntry(_ entry: InventoryEntry) -> InventoryEntry? 
     )
 }
 
-private func treasureEntriesStackTogether(_ lhs: InventoryEntry, _ rhs: InventoryEntry) -> Bool {
-    guard !lhs.isContainer, !rhs.isContainer else { return false }
-    guard lhs.containerId == rhs.containerId else { return false }
-    return normalizedTreasureText(lhs.name) == normalizedTreasureText(rhs.name)
-        && normalizedTreasureText(lhs.category) == normalizedTreasureText(rhs.category)
-        && normalizedTreasureText(lhs.url) == normalizedTreasureText(rhs.url)
-        && lhs.value == rhs.value
-        && lhs.weight == rhs.weight
-}
-
-private func normalizedTreasureText(_ value: String?) -> String? {
-    guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
-        return nil
-    }
-    return trimmed
-}
-
-private func stackTreasureEntry(
-    into inventory: [InventoryEntry],
-    entry: InventoryEntry
-) -> [InventoryEntry] {
-    let normalizedEntry = InventoryEntry(
-        id: entry.id,
-        name: entry.name.trimmingCharacters(in: .whitespacesAndNewlines),
-        quantity: max(1, entry.quantity),
-        value: entry.value,
-        weight: entry.weight,
-        url: normalizedTreasureText(entry.url),
-        category: normalizedTreasureText(entry.category),
-        containerId: entry.containerId,
-        isContainer: false
-    )
-    var nextInventory = inventory
-    if let index = nextInventory.firstIndex(where: { treasureEntriesStackTogether($0, normalizedEntry) }) {
-        let existing = nextInventory[index]
-        nextInventory[index] = InventoryEntry(
-            id: existing.id ?? normalizedEntry.id,
-            name: existing.name,
-            quantity: existing.quantity + normalizedEntry.quantity,
-            value: existing.value,
-            weight: existing.weight,
-            url: existing.url,
-            category: existing.category,
-            containerId: existing.containerId,
-            isContainer: false
-        )
-    } else {
-        nextInventory.append(InventoryEntry(
-            id: normalizedEntry.id ?? UUID(),
-            name: normalizedEntry.name,
-            quantity: normalizedEntry.quantity,
-            value: normalizedEntry.value,
-            weight: normalizedEntry.weight,
-            url: normalizedEntry.url,
-            category: normalizedEntry.category,
-            containerId: nil,
-            isContainer: false
-        ))
-    }
-    return nextInventory
-}
-
 private func requireRefereeSession(
     _ req: Request,
     campaignStore: CampaignStore
@@ -547,7 +485,7 @@ func publishCampaignUpdate(
     flushCharacterChanges: Bool = false
 ) async {
     let characterRevisions = await userStore.pendingCharacterBroadcastRevisions(campaignName: campaign.name)
-    let isEncounterTransition = event == "encounter-start" || event == "encounter-resume"
+    let isEncounterTransition = event == "encounter-start" || event == "encounter-resume" || event == "initiative-start"
     if !characterRevisions.isEmpty && !flushCharacterChanges && !isEncounterTransition && event != "turn-changed" {
         await userStore.queueCharacterBroadcastEvent(campaignName: campaign.name, event: event)
         return
@@ -1096,6 +1034,27 @@ func routes(
         return claimed
     }
 
+    app.patch("referee", "campaigns", ":campaignId", "characters", ":id", "inventory") { req async throws -> PlayerView in
+        guard let campaignIDString = req.parameters.get("campaignId"),
+              let routeCampaignID = UUID(uuidString: campaignIDString),
+              let idString = req.parameters.get("id"),
+              let id = UUID(uuidString: idString) else {
+            throw Abort(.badRequest)
+        }
+        let (campaign, _) = try await requireRefereeSession(req, campaignStore: campaignStore)
+        guard campaign.id == routeCampaignID else {
+            throw Abort(.conflict, reason: "Campaign is not active.")
+        }
+        let input = try req.content.decode(InventoryListUpdateInput.self)
+        let updated = try await userStore.applyInventoryOperations(
+            id: id,
+            campaignName: campaign.name,
+            operations: input.operations
+        )
+        await publishCampaignUpdate(campaign: campaign, userStore: userStore, eventHub: eventHub, event: "state-updated")
+        return updated
+    }
+
     app.post("conditions") { req async throws -> HTTPStatus in
         let _ = try await requireRefereeSession(req, campaignStore: campaignStore)
         let input = try req.content.decode(ConditionsInput.self)
@@ -1267,19 +1226,46 @@ func routes(
     }
 
     app.post("encounter", "start") { req async throws -> GameState in
-        logConnection(req, action: "encounter-start")
+        logConnection(req, action: "initiative-start")
         let (campaign, _) = try await requireRefereeSession(req, campaignStore: campaignStore)
         let campaignName = campaign.name
         let library = await campaignStore.library()
-        await userStore.autoRollUnsetInitiativeForReferee(
+        _ = await campaignStore.setEncounterState(.rolling)
+        let encounterState = await userStore.beginInitiativePhase(
             campaignName: campaignName,
             standardDie: library.standardDie
         )
-        await userStore.resetTurnState(campaignName: campaignName)
+        if encounterState == .active {
+            _ = await campaignStore.setEncounterState(.active)
+        }
+        let updatedCampaign = await campaignStore.activeCampaign() ?? campaign
+        let resolvedEncounterState = updatedCampaign.encounterState
+        let state = await userStore.state(
+            campaignName: campaignName,
+            includeHidden: true,
+            encounterState: resolvedEncounterState
+        )
+        await publishCampaignUpdate(
+            campaign: updatedCampaign,
+            userStore: userStore,
+            eventHub: eventHub,
+            event: resolvedEncounterState == .active ? "encounter-start" : "initiative-start"
+        )
+        return state
+    }
+
+    app.post("encounter", "activate") { req async throws -> GameState in
+        logConnection(req, action: "encounter-activate")
+        let (campaign, _) = try await requireRefereeSession(req, campaignStore: campaignStore)
+        let library = await campaignStore.library()
+        await userStore.forceActivateEncounter(
+            campaignName: campaign.name,
+            standardDie: library.standardDie
+        )
         _ = await campaignStore.setEncounterState(.active)
         let updatedCampaign = await campaignStore.activeCampaign() ?? campaign
         let state = await userStore.state(
-            campaignName: campaignName,
+            campaignName: campaign.name,
             includeHidden: true,
             encounterState: .active
         )
@@ -1444,7 +1430,7 @@ func routes(
             tokenDescription: input.tokenDescription,
             referenceUrl: input.referenceUrl,
             statBlockId: input.statBlockId,
-            initiative: input.initiative,
+            initiative: input.initiative ?? existingCharacter?.initiative,
             initiativeGroupId: input.initiativeGroupId,
             initiativeGroupIndex: input.initiativeGroupIndex,
             stats: input.stats,
@@ -1459,7 +1445,7 @@ func routes(
             conditions: input.conditions.map { Set($0) }
         )
         var responseCharacter = created
-        if campaign.encounterState == .active,
+        if campaign.encounterState == .rolling || campaign.encounterState == .active,
            try await isRefereeSession(session, in: campaign.id, on: req.db) {
             responseCharacter = await userStore.rollInitiativeForCharacter(
                 id: created.id,
@@ -1467,11 +1453,19 @@ func routes(
             ) ?? created
         }
         await refreshPlayerClaimActivity(campaign: campaign, session: session, userStore: userStore)
+        var updatedCampaign = campaign
+        var updateEvent = "state-updated"
+        if campaign.encounterState == .rolling,
+           await userStore.completeInitiativePhaseIfReady(campaignName: campaign.name) {
+            _ = await campaignStore.setEncounterState(.active)
+            updatedCampaign = await campaignStore.activeCampaign() ?? campaign
+            updateEvent = "encounter-start"
+        }
         await publishCampaignUpdate(
-            campaign: campaign,
+            campaign: updatedCampaign,
             userStore: userStore,
             eventHub: eventHub,
-            event: "state-updated"
+            event: updateEvent
         )
         return responseCharacter
     }
@@ -1557,7 +1551,7 @@ func routes(
             tokenDescription: input.tokenDescription,
             referenceUrl: input.referenceUrl,
             statBlockId: input.statBlockId,
-            initiative: input.initiative,
+            initiative: input.initiative ?? existing.initiative,
             initiativeGroupId: input.initiativeGroupId,
             initiativeGroupIndex: input.initiativeGroupIndex,
             stats: input.stats,
@@ -1578,6 +1572,33 @@ func routes(
             eventHub: eventHub,
             event: "state-updated"
         )
+        return updated
+    }
+
+    app.patch("campaigns", ":campaignId", "me", "characters", ":id", "inventory") { req async throws -> PlayerView in
+        guard let campaignIDString = req.parameters.get("campaignId"),
+              let routeCampaignID = UUID(uuidString: campaignIDString),
+              let idString = req.parameters.get("id"),
+              let id = UUID(uuidString: idString) else {
+            throw Abort(.badRequest)
+        }
+        let (campaign, session) = try await requireActiveCampaignSession(req, campaignStore: campaignStore)
+        guard campaign.id == routeCampaignID else {
+            throw Abort(.conflict, reason: "Campaign is not active.")
+        }
+        guard let existing = await userStore.characterState(for: id),
+              existing.campaignName == campaign.name,
+              existing.ownerId == session.id else {
+            throw Abort(.unauthorized, reason: "Character not owned by current session.")
+        }
+        let input = try req.content.decode(InventoryListUpdateInput.self)
+        let updated = try await userStore.applyInventoryOperations(
+            id: id,
+            campaignName: campaign.name,
+            operations: input.operations
+        )
+        await refreshPlayerClaimActivity(campaign: campaign, session: session, userStore: userStore)
+        await publishCampaignUpdate(campaign: campaign, userStore: userStore, eventHub: eventHub, event: "state-updated")
         return updated
     }
 
@@ -1647,6 +1668,60 @@ func routes(
             event: "state-updated"
         )
         return .noContent
+    }
+
+    app.patch("characters", ":id", "initiative") { req async throws -> PlayerView in
+        guard let idString = req.parameters.get("id"),
+              let id = UUID(uuidString: idString) else {
+            throw Abort(.badRequest)
+        }
+        let (campaign, session) = try await requireActiveCampaignMemberSession(req, campaignStore: campaignStore)
+        let input = try req.content.decode(CharacterInitiativeInput.self)
+        let referee = try await isRefereeSession(session, in: campaign.id, on: req.db)
+        let updateResult = try await userStore.setCharacterInitiative(
+            id: id,
+            initiative: input.initiative,
+            campaignName: campaign.name,
+            sessionID: session.id,
+            isReferee: referee
+        )
+        let autoActivated = await userStore.completeInitiativePhaseIfReady(campaignName: campaign.name)
+        let updatedCampaign: CampaignState
+        let event: String
+        if autoActivated {
+            _ = await campaignStore.setEncounterState(.active)
+            updatedCampaign = await campaignStore.activeCampaign() ?? campaign
+            event = "encounter-start"
+        } else {
+            updatedCampaign = campaign
+            event = updateResult.currentTurnChanged ? "turn-changed" : "state-updated"
+        }
+        await publishCampaignUpdate(
+            campaign: updatedCampaign,
+            userStore: userStore,
+            eventHub: eventHub,
+            event: event
+        )
+        return updateResult.character
+    }
+
+    app.patch("characters", ":id", "conditions") { req async throws -> PlayerView in
+        guard let idString = req.parameters.get("id"),
+              let id = UUID(uuidString: idString) else {
+            throw Abort(.badRequest)
+        }
+        let (campaign, session) = try await requireActiveCampaignMemberSession(req, campaignStore: campaignStore)
+        let input = try req.content.decode(CharacterConditionsInput.self)
+        let referee = try await isRefereeSession(session, in: campaign.id, on: req.db)
+        let updated = try await userStore.setCharacterConditions(
+            id: id,
+            conditions: Set(input.conditions),
+            campaignName: campaign.name,
+            sessionID: session.id,
+            isReferee: referee
+        )
+        await publishCampaignUpdate(campaign: campaign, userStore: userStore, eventHub: eventHub, event: "state-updated")
+        return updated
     }
 
     app.patch("characters", ":id", "rename") { req async throws -> HTTPStatus in
@@ -1754,10 +1829,31 @@ func routes(
     }
 
     app.put("campaign", "party-treasure") { req async throws -> CampaignState in
-        _ = try await requireActiveCampaignParticipantSession(req, campaignStore: campaignStore)
+        let (campaign, _) = try await requireActiveCampaignParticipantSession(req, campaignStore: campaignStore)
         let input = try req.content.decode(PartyTreasureUpdateInput.self)
         let normalized = input.items.compactMap { normalizeTreasureEntry($0) }
-        let updated = try await campaignStore.updatePartyTreasure(normalized, currency: input.currency)
+        let updated = try await campaignStore.updatePartyTreasure(
+            normalized,
+            currency: input.currency,
+            expectedCampaignID: campaign.id
+        )
+        await publishCampaignUpdate(
+            campaign: updated,
+            userStore: userStore,
+            eventHub: eventHub,
+            event: "campaign-updated"
+        )
+        return updated
+    }
+
+    app.patch("campaign", "party-treasure") { req async throws -> CampaignState in
+        let (campaign, _) = try await requireActiveCampaignParticipantSession(req, campaignStore: campaignStore)
+        let input = try req.content.decode(InventoryListUpdateInput.self)
+        let updated = try await campaignStore.updatePartyTreasure(
+            operations: input.operations,
+            currency: input.currency,
+            expectedCampaignID: campaign.id
+        )
         await publishCampaignUpdate(
             campaign: updated,
             userStore: userStore,
@@ -1773,63 +1869,22 @@ func routes(
         guard let currentCampaign = await campaignStore.activeCampaign(), currentCampaign.id == campaign.id else {
             throw Abort(.conflict, reason: "Campaign is not active.")
         }
-        guard var claimant = await userStore.characterState(for: input.characterId),
-              claimant.campaignName == campaign.name else {
-            throw Abort(.notFound, reason: "Character not found.")
-        }
-        guard claimant.ownerId == session.id || claimant.claimedSessionId == session.id else {
-            throw Abort(.forbidden, reason: "Claim access required.")
-        }
-        let treasure = await campaignStore.partyTreasure()
-        guard let itemIndex = treasure.firstIndex(where: { $0.id == input.itemId }) else {
-            throw Abort(.notFound, reason: "Party treasure item not found.")
-        }
-        let claimedItem = treasure[itemIndex]
-        let requestedQuantity = max(1, input.quantity ?? 1)
-        guard requestedQuantity <= claimedItem.quantity else {
-            throw Abort(.badRequest, reason: "Requested quantity exceeds available party treasure.")
-        }
-        let remainingQuantity = claimedItem.quantity - requestedQuantity
-        var updatedTreasure = treasure
-        if remainingQuantity > 0 {
-            updatedTreasure[itemIndex] = InventoryEntry(
-                id: claimedItem.id,
-                name: claimedItem.name,
-                quantity: remainingQuantity,
-                value: claimedItem.value,
-                weight: claimedItem.weight,
-                url: claimedItem.url,
-                category: claimedItem.category,
-                containerId: claimedItem.containerId,
-                isContainer: claimedItem.isContainer
-            )
-        } else {
-            updatedTreasure.remove(at: itemIndex)
-        }
-
-        let claimedInventoryItem = InventoryEntry(
-            id: UUID(),
-            name: claimedItem.name,
-            quantity: requestedQuantity,
-            value: claimedItem.value,
-            weight: claimedItem.weight,
-            url: claimedItem.url,
-            category: claimedItem.category,
-            containerId: nil,
-            isContainer: false
+        let updated = try await campaignStore.claimPartyTreasure(
+            itemID: input.itemId,
+            characterID: input.characterId,
+            quantity: input.quantity ?? 1,
+            claimantSessionID: session.id,
+            campaignName: campaign.name,
+            expectedCampaignID: campaign.id,
+            userStore: userStore
         )
-
-        claimant.inventory = stackTreasureEntry(into: claimant.inventory, entry: claimedInventoryItem)
-
-        _ = try await userStore.replaceCharacterState(claimant)
-        let updatedCampaign = try await campaignStore.updatePartyTreasure(updatedTreasure)
         await publishCampaignUpdate(
-            campaign: updatedCampaign,
+            campaign: updated.campaign,
             userStore: userStore,
             eventHub: eventHub,
             event: "campaign-updated"
         )
-        return updatedCampaign
+        return updated.campaign
     }
 
     app.get("campaign", "userdata") { req async throws -> CampaignUserDataResponse in

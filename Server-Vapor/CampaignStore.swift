@@ -17,6 +17,8 @@ actor CampaignStore {
     private var currentSelectedMapID: String?
     private var currentCampaignID: UUID?
     private var database: (any Database)?
+    private var partyTreasureMutationIsActive = false
+    private var partyTreasureMutationWaiters: [CheckedContinuation<Void, Never>] = []
     private let restorePersistedState: Bool
     private let persistChanges: Bool
 
@@ -210,28 +212,30 @@ actor CampaignStore {
     }
 
     func selectCampaign(id campaignID: UUID) async throws -> CampaignState {
-        guard let database else {
-            throw Abort(.internalServerError, reason: "Database is not configured.")
-        }
-        guard let loaded = try await DatabasePersistence.loadCampaign(id: campaignID, on: database) else {
-            throw Abort(.notFound, reason: "Campaign not found.")
-        }
+        try await withPartyTreasureMutation {
+            guard let database else {
+                throw Abort(.internalServerError, reason: "Database is not configured.")
+            }
+            guard let loaded = try await DatabasePersistence.loadCampaign(id: campaignID, on: database) else {
+                throw Abort(.notFound, reason: "Campaign not found.")
+            }
 
-        currentCampaignID = loaded.id
-        currentName = loaded.name
-        currentRulesetId = loaded.rulesetId
-        currentLibrary = try RuleSetLibraryLoader.loadLibrary(id: loaded.rulesetId)
-        currentEncounterState = loaded.encounterState
-        currentClaimTimeoutMinutes = loaded.claimTimeoutMinutes
-        currentIsInviteOnly = loaded.isInviteOnly
-        currentUserdataFiles = loaded.userdataFiles
-        currentUserdataLibraries = loaded.userdataLibraries
-        currentEnabledRulesetIds = loaded.enabledRulesetIds
-        currentPartyTreasure = loaded.partyTreasure
-        currentCurrency = loaded.currency
-        currentSelectedMapID = loaded.selectedMapID
-        try await DatabasePersistence.markCampaignSelected(campaignID: campaignID, on: database)
-        return state()!
+            currentCampaignID = loaded.id
+            currentName = loaded.name
+            currentRulesetId = loaded.rulesetId
+            currentLibrary = try RuleSetLibraryLoader.loadLibrary(id: loaded.rulesetId)
+            currentEncounterState = loaded.encounterState
+            currentClaimTimeoutMinutes = loaded.claimTimeoutMinutes
+            currentIsInviteOnly = loaded.isInviteOnly
+            currentUserdataFiles = loaded.userdataFiles
+            currentUserdataLibraries = loaded.userdataLibraries
+            currentEnabledRulesetIds = loaded.enabledRulesetIds
+            currentPartyTreasure = loaded.partyTreasure
+            currentCurrency = loaded.currency
+            currentSelectedMapID = loaded.selectedMapID
+            try await DatabasePersistence.markCampaignSelected(campaignID: campaignID, on: database)
+            return state()!
+        }
     }
 
     func update(
@@ -240,52 +244,54 @@ actor CampaignStore {
         claimTimeoutMinutes: Int? = nil,
         isInviteOnly: Bool? = nil
     ) async throws -> CampaignState {
-        if restorePersistedState,
-           let database,
-           let loaded = try await DatabasePersistence.loadCampaign(named: name, on: database) {
-            let updatedID = try await DatabasePersistence.updateCampaignMetadata(
-                id: loaded.id,
-                name: name,
-                rulesetId: rulesetId,
-                claimTimeoutMinutes: claimTimeoutMinutes ?? loaded.claimTimeoutMinutes,
-                isInviteOnly: isInviteOnly ?? loaded.isInviteOnly,
-                on: database
-            )
-            guard let updated = try await DatabasePersistence.loadCampaign(id: updatedID, on: database) else {
-                throw Abort(.internalServerError, reason: "Failed to load updated campaign.")
+        try await withPartyTreasureMutation {
+            if restorePersistedState,
+               let database,
+               let loaded = try await DatabasePersistence.loadCampaign(named: name, on: database) {
+                let updatedID = try await DatabasePersistence.updateCampaignMetadata(
+                    id: loaded.id,
+                    name: name,
+                    rulesetId: rulesetId,
+                    claimTimeoutMinutes: claimTimeoutMinutes ?? loaded.claimTimeoutMinutes,
+                    isInviteOnly: isInviteOnly ?? loaded.isInviteOnly,
+                    on: database
+                )
+                guard let updated = try await DatabasePersistence.loadCampaign(id: updatedID, on: database) else {
+                    throw Abort(.internalServerError, reason: "Failed to load updated campaign.")
+                }
+                currentCampaignID = updated.id
+                currentName = updated.name
+                currentRulesetId = updated.rulesetId
+                currentLibrary = try RuleSetLibraryLoader.loadLibrary(id: updated.rulesetId)
+                currentEncounterState = updated.encounterState
+                currentClaimTimeoutMinutes = updated.claimTimeoutMinutes
+                currentIsInviteOnly = updated.isInviteOnly
+                currentUserdataFiles = updated.userdataFiles
+                currentUserdataLibraries = updated.userdataLibraries
+                currentEnabledRulesetIds = updated.enabledRulesetIds
+                currentPartyTreasure = updated.partyTreasure
+                currentCurrency = updated.currency
+                currentSelectedMapID = updated.selectedMapID
+                try await DatabasePersistence.markCampaignSelected(campaignID: updatedID, on: database)
+                return state()!
             }
-            currentCampaignID = updated.id
-            currentName = updated.name
-            currentRulesetId = updated.rulesetId
-            currentLibrary = try RuleSetLibraryLoader.loadLibrary(id: updated.rulesetId)
-            currentEncounterState = updated.encounterState
-            currentClaimTimeoutMinutes = updated.claimTimeoutMinutes
-            currentIsInviteOnly = updated.isInviteOnly
-            currentUserdataFiles = updated.userdataFiles
-            currentUserdataLibraries = updated.userdataLibraries
-            currentEnabledRulesetIds = updated.enabledRulesetIds
-            currentPartyTreasure = updated.partyTreasure
-            currentCurrency = updated.currency
-            currentSelectedMapID = updated.selectedMapID
-            try await DatabasePersistence.markCampaignSelected(campaignID: updatedID, on: database)
-            return state()!
-        }
 
-        let library = try RuleSetLibraryLoader.loadLibrary(id: rulesetId)
-        currentName = name
-        currentRulesetId = library.id
-        currentLibrary = library
-        currentEncounterState = .new
-        currentClaimTimeoutMinutes = max(-1, claimTimeoutMinutes ?? 5)
-        currentIsInviteOnly = isInviteOnly ?? false
+            let library = try RuleSetLibraryLoader.loadLibrary(id: rulesetId)
+            currentName = name
+            currentRulesetId = library.id
+            currentLibrary = library
+            currentEncounterState = .new
+            currentClaimTimeoutMinutes = max(-1, claimTimeoutMinutes ?? 5)
+            currentIsInviteOnly = isInviteOnly ?? false
             currentUserdataFiles = []
             currentUserdataLibraries = []
             currentEnabledRulesetIds = [library.id]
-        currentPartyTreasure = []
-        currentCurrency = []
-        currentSelectedMapID = nil
-        await savePersistedStateIfNeeded()
-        return state()!
+            currentPartyTreasure = []
+            currentCurrency = []
+            currentSelectedMapID = nil
+            await savePersistedStateIfNeeded()
+            return state()!
+        }
     }
 
     private func savePersistedStateIfNeeded() async {
@@ -391,21 +397,253 @@ actor CampaignStore {
         currentCurrency
     }
 
-    func updatePartyTreasure(_ items: [InventoryEntry], currency: [CurrencyAmount]? = nil) async throws -> CampaignState {
-        guard let database, let currentCampaignID else {
-            throw Abort(.internalServerError, reason: "Database is not configured.")
+    func updatePartyTreasure(
+        _ items: [InventoryEntry],
+        currency: [CurrencyAmount]? = nil,
+        expectedCampaignID: UUID? = nil
+    ) async throws -> CampaignState {
+        try await withPartyTreasureMutation {
+            guard let database, let currentCampaignID else {
+                throw Abort(.internalServerError, reason: "Database is not configured.")
+            }
+            guard expectedCampaignID == nil || expectedCampaignID == currentCampaignID else {
+                throw Abort(.conflict, reason: "Campaign is not active.")
+            }
+            let normalizedItems = normalizePartyTreasure(items)
+            let normalizedCurrency = currency.map(normalizeCurrency)
+            try await DatabasePersistence.updateCampaignPartyTreasure(
+                campaignID: currentCampaignID,
+                items: normalizedItems,
+                currency: normalizedCurrency,
+                on: database
+            )
+            currentPartyTreasure = normalizedItems
+            if let normalizedCurrency {
+                currentCurrency = normalizedCurrency
+            }
+            return state()!
         }
-        currentPartyTreasure = normalizePartyTreasure(items)
-        if let currency {
-            currentCurrency = normalizeCurrency(currency)
+    }
+
+    func updatePartyTreasure(
+        operations: [InventoryListOperation],
+        currency: [CurrencyAmount]? = nil,
+        expectedCampaignID: UUID? = nil
+    ) async throws -> CampaignState {
+        try await withPartyTreasureMutation {
+            guard let database, let currentCampaignID else {
+                throw Abort(.internalServerError, reason: "Database is not configured.")
+            }
+            guard expectedCampaignID == nil || expectedCampaignID == currentCampaignID else {
+                throw Abort(.conflict, reason: "Campaign is not active.")
+            }
+            let updatedItems = try applyPartyTreasureOperations(operations, to: currentPartyTreasure)
+            let normalizedCurrency = currency.map(normalizeCurrency)
+            try await DatabasePersistence.updateCampaignPartyTreasure(
+                campaignID: currentCampaignID,
+                items: updatedItems,
+                currency: normalizedCurrency,
+                on: database
+            )
+            currentPartyTreasure = updatedItems
+            if let normalizedCurrency {
+                currentCurrency = normalizedCurrency
+            }
+            return state()!
         }
-        try await DatabasePersistence.updateCampaignPartyTreasure(
-            campaignID: currentCampaignID,
-            items: currentPartyTreasure,
-            currency: currency != nil ? currentCurrency : nil,
-            on: database
-        )
-        return state()!
+    }
+
+    func claimPartyTreasure(
+        itemID: UUID,
+        characterID: UUID,
+        quantity: Int,
+        claimantSessionID: UUID,
+        campaignName: String,
+        expectedCampaignID: UUID,
+        userStore: UserStore
+    ) async throws -> (campaign: CampaignState, character: PlayerView) {
+        try await withPartyTreasureMutation {
+            guard let database, let currentCampaignID,
+                  currentCampaignID == expectedCampaignID,
+                  currentName == campaignName else {
+                throw Abort(.conflict, reason: "Campaign is not active.")
+            }
+            guard let currentCharacter = await userStore.characterState(for: characterID),
+                  currentCharacter.campaignName == campaignName else {
+                throw Abort(.notFound, reason: "Character not found.")
+            }
+            guard currentCharacter.ownerId == claimantSessionID || currentCharacter.claimedSessionId == claimantSessionID else {
+                throw Abort(.forbidden, reason: "Claim access required.")
+            }
+            guard let itemIndex = currentPartyTreasure.firstIndex(where: { $0.id == itemID }) else {
+                throw Abort(.notFound, reason: "Party treasure item not found.")
+            }
+            guard quantity > 0 else {
+                throw Abort(.badRequest, reason: "Requested quantity must be greater than zero.")
+            }
+            let claimedItem = currentPartyTreasure[itemIndex]
+            guard quantity <= claimedItem.quantity else {
+                throw Abort(.conflict, reason: "Requested quantity exceeds available party treasure.")
+            }
+
+            var updatedTreasure = currentPartyTreasure
+            let remainingQuantity = claimedItem.quantity - quantity
+            if remainingQuantity == 0 {
+                updatedTreasure.remove(at: itemIndex)
+            } else {
+                updatedTreasure[itemIndex] = InventoryEntry(
+                    id: claimedItem.id,
+                    name: claimedItem.name,
+                    quantity: remainingQuantity,
+                    value: claimedItem.value,
+                    weight: claimedItem.weight,
+                    url: claimedItem.url,
+                    category: claimedItem.category,
+                    containerId: claimedItem.containerId,
+                    isContainer: claimedItem.isContainer
+                )
+            }
+
+            let claimedInventoryItem = InventoryEntry(
+                id: UUID(),
+                name: claimedItem.name,
+                quantity: quantity,
+                value: claimedItem.value,
+                weight: claimedItem.weight,
+                url: claimedItem.url,
+                category: claimedItem.category,
+                containerId: nil,
+                isContainer: false
+            )
+            var updatedCharacter = currentCharacter
+            updatedCharacter.inventory = stackTreasureEntry(into: currentCharacter.inventory, entry: claimedInventoryItem)
+            let treasureToPersist = updatedTreasure
+            let characterToPersist = updatedCharacter
+
+            let updatedView = try await userStore.performDatabaseActionAndReplaceCharacterState(characterToPersist) {
+                try await database.transaction { transaction in
+                    try await DatabasePersistence.updateCampaignPartyTreasure(
+                        campaignID: currentCampaignID,
+                        items: treasureToPersist,
+                        on: transaction
+                    )
+                    try await DatabasePersistence.persistCharacter(
+                        characterToPersist,
+                        campaignID: currentCampaignID,
+                        on: transaction
+                    )
+                }
+            }
+
+            currentPartyTreasure = updatedTreasure
+            return (state()!, updatedView)
+        }
+    }
+
+    private func acquirePartyTreasureMutation() async {
+        if !partyTreasureMutationIsActive {
+            partyTreasureMutationIsActive = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            partyTreasureMutationWaiters.append(continuation)
+        }
+        partyTreasureMutationIsActive = true
+    }
+
+    private func releasePartyTreasureMutation() {
+        precondition(partyTreasureMutationIsActive)
+        if partyTreasureMutationWaiters.isEmpty {
+            partyTreasureMutationIsActive = false
+            return
+        }
+        partyTreasureMutationWaiters.removeFirst().resume()
+    }
+
+    private func withPartyTreasureMutation<T>(_ action: () async throws -> T) async rethrows -> T {
+        await acquirePartyTreasureMutation()
+        defer { releasePartyTreasureMutation() }
+        return try await action()
+    }
+
+    private func applyPartyTreasureOperations(
+        _ operations: [InventoryListOperation],
+        to source: [InventoryEntry]
+    ) throws -> [InventoryEntry] {
+        var items = source
+        for operation in operations {
+            switch operation.action {
+            case "upsert":
+                guard let entry = operation.entry, let itemID = entry.id,
+                      operation.itemId == nil || operation.itemId == itemID else {
+                    throw Abort(.badRequest, reason: "An upsert operation requires an item entry with a matching id.")
+                }
+                let normalized = normalizePartyTreasure([entry]).first
+                guard let normalized else {
+                    throw Abort(.badRequest, reason: "Treasure item name is required.")
+                }
+                if let index = items.firstIndex(where: { $0.id == itemID }) {
+                    items[index] = normalized
+                } else {
+                    items.append(normalized)
+                }
+            case "remove":
+                guard let itemID = operation.itemId else {
+                    throw Abort(.badRequest, reason: "A remove operation requires an item id.")
+                }
+                items.removeAll { $0.id == itemID }
+            default:
+                throw Abort(.badRequest, reason: "Inventory operation must be 'upsert' or 'remove'.")
+            }
+        }
+        return items
+    }
+
+    private func stackTreasureEntry(into inventory: [InventoryEntry], entry: InventoryEntry) -> [InventoryEntry] {
+        let name = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let url = normalizedTreasureText(entry.url)
+        let category = normalizedTreasureText(entry.category)
+        var nextInventory = inventory
+        if let index = nextInventory.firstIndex(where: { existing in
+            !existing.isContainer && existing.containerId == nil &&
+                existing.name.trimmingCharacters(in: .whitespacesAndNewlines) == name &&
+                normalizedTreasureText(existing.category) == category &&
+                normalizedTreasureText(existing.url) == url &&
+                existing.value == entry.value && existing.weight == entry.weight
+        }) {
+            let existing = nextInventory[index]
+            nextInventory[index] = InventoryEntry(
+                id: existing.id ?? entry.id,
+                name: existing.name,
+                quantity: existing.quantity + entry.quantity,
+                value: existing.value,
+                weight: existing.weight,
+                url: existing.url,
+                category: existing.category,
+                containerId: nil,
+                isContainer: false
+            )
+        } else {
+            nextInventory.append(InventoryEntry(
+                id: entry.id ?? UUID(),
+                name: name,
+                quantity: max(1, entry.quantity),
+                value: entry.value,
+                weight: entry.weight,
+                url: url,
+                category: category,
+                containerId: nil,
+                isContainer: false
+            ))
+        }
+        return nextInventory
+    }
+
+    private func normalizedTreasureText(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
     }
 
     private func normalizeUserdataFiles(_ files: [String]) -> [String] {

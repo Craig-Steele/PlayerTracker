@@ -70,6 +70,7 @@
       };
       source.addEventListener('encounter-start', handleEncounterStateChange);
       source.addEventListener('encounter-resume', handleEncounterStateChange);
+      source.addEventListener('initiative-start', requestRefresh);
       source.addEventListener('campaign-updated', requestRefresh);
       source.addEventListener('state-updated', requestRefresh);
       source.addEventListener('turn-changed', requestRefresh);
