@@ -45,7 +45,7 @@ Character mutations update the server's in-memory copy and advance its revision 
 | `GET /me` | none | Same player identity projection. |
 | `GET /me/campaigns` | none | `CampaignSummary[]` for memberships. |
 | `POST /campaigns/:campaignId/keepalive` | none | `200`; active campaign member, refreshes claim activity. |
-| `GET /campaigns/:campaignId/events` | none; request `Accept: text/event-stream` for streaming | SSE: `snapshot`, then campaign events. Snapshot data is `{campaign:CampaignState,gameState:GameState}`. Without event-stream Accept, returns one snapshot event as text. |
+| `GET /campaigns/:campaignId/events` | none; request `Accept: text/event-stream` for streaming | SSE: `snapshot`, then campaign events. Snapshot data is `{campaign:CampaignState,gameState:GameState}`. The `turn-changed` event uses the compact `{round,currentTurnId,revealedCharacter?}` payload. Without event-stream Accept, returns one snapshot event as text. |
 | `GET /campaign/events` | none; `Accept: text/event-stream` for streaming | SSE snapshot/events for active campaign selection: `{campaign:CampaignState|null}`. |
 | `GET /campaigns/:campaignId/members` | none | `CampaignMemberSummary[]`; owner/referee invite manager. |
 | `POST /campaigns/:campaignId/invites` | `{playerName?}` | `{campaign:CampaignSummary,token,playerName?}`; invite manager. |
@@ -64,8 +64,8 @@ Character mutations update the server's in-memory copy and advance its revision 
 | `PATCH /campaigns/:campaignId` | Same campaign input | `CampaignSummary`; updates campaign metadata; optional referee session IDs are also applied. |
 | `POST /campaigns/:campaignId/select` | none | Selected `CampaignState`; owner only. |
 | `GET /state` | optional `view=referee` | `GameState`; referee view requires referee access; ordinary view filters hidden state. |
-| `POST /turn-complete` | none | Updated `GameState`; advances turn. |
-| `POST /turn-set/:id` | none | Updated `GameState`; sets current turn by character UUID. |
+| `POST /turn-complete` | `{expectedRound,expectedCurrentTurnId}` | `{round,currentTurnId,revealedCharacter?}`; advances turn only when the expected turn still matches; `409` if another client already changed it. |
+| `POST /turn-set/:id` | none | `{round,currentTurnId,revealedCharacter?}`; referee sets current turn by character UUID. |
 | `POST /encounter/new` | none | Updated `GameState`; resets encounter. |
 | `POST /encounter/start` | none | Updated `GameState`; enters initiative rolling and auto-rolls unset referee characters with app rolls enabled. Automatically activates if every participating character already has initiative. |
 | `POST /encounter/activate` | none | Updated `GameState`; referee force-starts round one, auto-rolling unset characters with app rolls enabled and leaving manual-only characters unrolled. |

@@ -11,6 +11,7 @@
     getCampaignId,
     refresh,
     onEncounterStart = () => {},
+    onTurnChanged = null,
     shouldSkipRefresh = () => false,
     consumeSkipRefresh = () => {},
     skipInitialSnapshot = false
@@ -73,7 +74,19 @@
       source.addEventListener('initiative-start', requestRefresh);
       source.addEventListener('campaign-updated', requestRefresh);
       source.addEventListener('state-updated', requestRefresh);
-      source.addEventListener('turn-changed', requestRefresh);
+      source.addEventListener('turn-changed', (event) => {
+        if (event?.data && event.data === lastEventData) return;
+        if (event?.data) lastEventData = event.data;
+        if (shouldSkipRefresh()) {
+          consumeSkipRefresh();
+          return;
+        }
+        if (typeof onTurnChanged === 'function') {
+          onTurnChanged(event);
+        } else {
+          refreshNow(event);
+        }
+      });
       source.addEventListener('update', requestRefresh);
       source.onerror = () => {
         // EventSource retries automatically; reconnect refresh comes from the initial snapshot.

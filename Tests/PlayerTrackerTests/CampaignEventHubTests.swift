@@ -39,8 +39,8 @@ struct CampaignEventHubTests {
 
         let message = await iterator.next()
         #expect(message?.event == "campaign-updated")
-        #expect(message?.snapshot.campaign.id == campaign.id)
-        #expect(message?.snapshot.gameState.round == 3)
+        #expect(message?.snapshot?.campaign.id == campaign.id)
+        #expect(message?.snapshot?.gameState.round == 3)
     }
 
     @Test("streams turn changed updates")
@@ -58,29 +58,21 @@ struct CampaignEventHubTests {
             partyTreasure: [],
             currency: []
         )
-        let snapshot = CampaignStreamSnapshot(
-            campaign: campaign,
-            gameState: GameState(
-                round: 4,
-                encounterState: .active,
-                currentTurnId: UUID(),
-                currentTurnName: "Hero",
-                players: []
-            )
-        )
+        let currentTurnID = UUID()
+        let update = TurnStateUpdate(round: 4, currentTurnId: currentTurnID, revealedCharacter: nil)
         let stream = await hub.subscribe(campaignID: campaign.id)
         var iterator = stream.makeAsyncIterator()
 
         await hub.publish(
             campaignID: campaign.id,
-            message: CampaignStreamMessage(event: "turn-changed", snapshot: snapshot)
+            message: CampaignStreamMessage(event: "turn-changed", turnUpdate: update)
         )
 
         let message = await iterator.next()
         #expect(message?.event == "turn-changed")
-        #expect(message?.snapshot.campaign.id == campaign.id)
-        #expect(message?.snapshot.gameState.round == 4)
-        #expect(message?.snapshot.gameState.currentTurnName == "Hero")
+        #expect(message?.snapshot == nil)
+        #expect(message?.turnUpdate?.round == 4)
+        #expect(message?.turnUpdate?.currentTurnId == currentTurnID)
     }
 
     @Test("shutdown finishes streams")

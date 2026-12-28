@@ -361,6 +361,7 @@ window.addEventListener('DOMContentLoaded', () => {
   let initiativeEditorCharacterId = null;
   let initiativeEditorOriginalValue = '';
   let currentTurnId = null;
+  let currentRound = 1;
   let encounterState = 'new';
   let skipRefresh = false;
   let activeCampaignId = null;
@@ -1131,6 +1132,7 @@ window.addEventListener('DOMContentLoaded', () => {
 
   const campaignLiveStream = window.PlayerTrackerLiveStream?.createCampaignLiveStream?.({
     getCampaignId: () => activeCampaignId,
+    onTurnChanged: (event) => applyTurnStateUpdate(event),
     refresh: async (event) => {
       const hasActiveCampaign = shouldReloadCampaignMetadata(event)
         ? await loadCampaign()
@@ -4579,6 +4581,7 @@ window.addEventListener('DOMContentLoaded', () => {
     currentTurnId = state.currentTurnId || null;
     encounterState = state.encounterState || 'new';
     const round = state.round || 1;
+    currentRound = round;
     const currentTurnPlayer = currentTurnId ? players.find((player) => player.id === currentTurnId) : null;
     updateEncounterStateDisplay(round);
     renderTurnTable(players, state.currentTurnId);
@@ -6397,7 +6400,7 @@ window.addEventListener('DOMContentLoaded', () => {
         }
         throw new Error('Server returned ' + res.status);
       }
-      await loadState();
+      applyTurnStateUpdate(await res.json());
     } catch (err) {
       if (statusDiv) statusDiv.textContent = `Failed to set turn: ${err.message}`;
     }
@@ -6780,17 +6783,51 @@ window.addEventListener('DOMContentLoaded', () => {
    */
   async function handleTurnComplete() {
     try {
-      const res = await fetch('/turn-complete', { method: 'POST' });
+      if (!currentTurnId) {
+        await loadState();
+        return;
+      }
+      const res = await fetch('/turn-complete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expectedRound: currentRound, expectedCurrentTurnId: currentTurnId })
+      });
       if (!res.ok) {
+        if (res.status === 409) {
+          await loadState();
+          return;
+        }
         if (res.status === 401 || res.status === 403) {
           window.location.replace('/index.html');
           return;
         }
         throw new Error('Server returned ' + res.status);
       }
-      await loadState();
+      applyTurnStateUpdate(await res.json());
     } catch (err) {
       if (statusDiv) statusDiv.textContent = `Error advancing turn: ${err.message}`;
+    }
+  }
+
+  function applyTurnStateUpdate(eventOrUpdate) {
+    try {
+      const update = eventOrUpdate?.data ? JSON.parse(eventOrUpdate.data) : eventOrUpdate;
+      if (!update || !Number.isInteger(update.round)) {
+        void loadState();
+        return;
+      }
+      if (update.revealedCharacter?.id) {
+        const index = currentPlayers.findIndex((player) => player.id === update.revealedCharacter.id);
+        if (index >= 0) currentPlayers[index] = update.revealedCharacter;
+        else currentPlayers.push(update.revealedCharacter);
+      }
+      currentTurnId = update.currentTurnId || null;
+      currentRound = update.round;
+      updateEncounterStateDisplay(currentRound);
+      renderTurnTable(currentPlayers, currentTurnId);
+      updateTurnControls();
+    } catch (_) {
+      void loadState();
     }
   }
 

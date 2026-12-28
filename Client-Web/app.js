@@ -1043,6 +1043,7 @@ window.addEventListener('DOMContentLoaded', () => {
   }
   const campaignLiveStream = window.PlayerTrackerLiveStream?.createCampaignLiveStream?.({
     getCampaignId: () => currentCampaignId,
+    onTurnChanged: (event) => applyTurnStateUpdate(event),
     refresh: async (event) => {
       const hasActiveCampaign = shouldReloadCampaignMetadata(event)
         ? await loadCampaign()
@@ -6901,10 +6902,79 @@ function getOwnerName() {
 
   // --- Turn complete (advance to next player) ------------------------------
 
+  function applyTurnStateUpdate(eventOrUpdate) {
+    let update = eventOrUpdate;
+    try {
+      if (eventOrUpdate?.data) update = JSON.parse(eventOrUpdate.data);
+      if (!update || !Number.isInteger(update.round) || !lastEncounterSnapshot) {
+        void loadState();
+        return;
+      }
+      const players = [...lastEncounterSnapshot.players];
+      if (update.revealedCharacter?.id) {
+        const index = players.findIndex((player) => player.id === update.revealedCharacter.id);
+        if (index >= 0) players[index] = update.revealedCharacter;
+        else players.push(update.revealedCharacter);
+        const mine = myCharacters.findIndex((player) => player.id === update.revealedCharacter.id);
+        if (mine >= 0) myCharacters[mine] = update.revealedCharacter;
+      }
+      const previousTurnId = currentTurnId;
+      currentTurnId = update.currentTurnId || null;
+      const currentTurnPlayer = currentTurnId
+        ? players.find((player) => player.id === currentTurnId) || null
+        : null;
+      encounterState = 'active';
+      lastEncounterSnapshot = {
+        players,
+        round: update.round,
+        currentTurnId,
+        currentTurnPlayer,
+        encounterState
+      };
+      lastStateJson = JSON.stringify({
+        round: update.round,
+        currentTurnName: currentTurnPlayer?.name || null,
+        currentTurnId,
+        players,
+        encounterState
+      });
+      updateEncounterStateDisplay(update.round, currentTurnPlayer);
+      renderEncounterRows(lastEncounterSnapshot);
+      if (update.revealedCharacter) {
+        syncMyCharacterStatsFromState(players);
+        syncConditionsFromState(players);
+      }
+      if (currentTurnId && currentTurnId !== previousTurnId && !formDirty && !isEditingForm &&
+          myCharacters.some((character) => character.id === currentTurnId) && selectedCharacterId !== currentTurnId) {
+        selectCharacter(currentTurnId);
+      }
+      lastTurnId = currentTurnId;
+      updateTurnCompleteButtonState();
+      updateRollInitiativeButtonState();
+    } catch (_) {
+      void loadState();
+    }
+  }
+
   async function handleTurnComplete() {
     try {
-      const res = await fetch('/turn-complete', { method: 'POST' });
+      if (!lastEncounterSnapshot?.currentTurnId) {
+        await loadState();
+        return;
+      }
+      const res = await fetch('/turn-complete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          expectedRound: lastEncounterSnapshot.round,
+          expectedCurrentTurnId: lastEncounterSnapshot.currentTurnId
+        })
+      });
       if (!res.ok) {
+        if (res.status === 409) {
+          await loadState();
+          return;
+        }
         if (res.status === 401 || res.status === 403) {
           if (res.status === 403 && preferPlayerView) {
             await invalidatePlayerSessionAndReturnToJoinPage();
@@ -6919,8 +6989,7 @@ function getOwnerName() {
         throw new Error('Server returned ' + res.status);
       }
 
-      lastStateJson = null;
-      await loadState();
+      applyTurnStateUpdate(await res.json());
     } catch (err) {
       statusDiv.textContent = 'Error advancing turn: ' + err.message;
     }

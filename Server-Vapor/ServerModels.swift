@@ -484,6 +484,17 @@ struct GameState: Content {
     let players: [PlayerView]
 }
 
+struct TurnCompleteInput: Content {
+    let expectedRound: Int
+    let expectedCurrentTurnId: UUID
+}
+
+struct TurnStateUpdate: Content, Sendable {
+    let round: Int
+    let currentTurnId: UUID?
+    let revealedCharacter: PlayerView?
+}
+
 struct CampaignStreamSnapshot: Content {
     let campaign: CampaignState
     let gameState: GameState
@@ -491,7 +502,20 @@ struct CampaignStreamSnapshot: Content {
 
 struct CampaignStreamMessage: Sendable {
     let event: String
-    let snapshot: CampaignStreamSnapshot
+    let snapshot: CampaignStreamSnapshot?
+    let turnUpdate: TurnStateUpdate?
+
+    init(event: String, snapshot: CampaignStreamSnapshot) {
+        self.event = event
+        self.snapshot = snapshot
+        self.turnUpdate = nil
+    }
+
+    init(event: String, turnUpdate: TurnStateUpdate) {
+        self.event = event
+        self.snapshot = nil
+        self.turnUpdate = turnUpdate
+    }
 }
 
 struct ActiveCampaignStreamSnapshot: Content {

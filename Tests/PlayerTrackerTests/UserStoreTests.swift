@@ -40,19 +40,20 @@ struct UserStoreTests {
         #expect(initialState.currentTurnId == first.id)
         #expect(initialState.currentTurnName == "First")
 
-        let nextState = await store.nextTurn(
+        let nextState = try await store.nextTurn(
             campaignName: campaignName,
-            includeHidden: true,
-            encounterState: .active
+            encounterState: .active,
+            expectedRound: initialState.round,
+            expectedCurrentTurnID: try #require(initialState.currentTurnId)
         )
         #expect(nextState.round == 1)
         #expect(nextState.currentTurnId == second.id)
-        #expect(nextState.currentTurnName == "Second")
 
-        let wrappedState = await store.nextTurn(
+        let wrappedState = try await store.nextTurn(
             campaignName: campaignName,
-            includeHidden: true,
-            encounterState: .active
+            encounterState: .active,
+            expectedRound: nextState.round,
+            expectedCurrentTurnID: try #require(nextState.currentTurnId)
         )
         #expect(wrappedState.round == 2)
         #expect(wrappedState.currentTurnId == first.id)

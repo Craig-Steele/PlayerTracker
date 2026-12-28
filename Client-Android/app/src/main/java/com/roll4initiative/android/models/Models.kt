@@ -84,6 +84,21 @@ data class GameStateDTO(
 )
 
 @Serializable
+data class TurnCompleteInputDTO(
+    val expectedRound: Int,
+    @Serializable(with = UUIDSerializer::class)
+    val expectedCurrentTurnId: UUID
+)
+
+@Serializable
+data class TurnStateUpdateDTO(
+    val round: Int,
+    @Serializable(with = UUIDSerializer::class)
+    val currentTurnId: UUID? = null,
+    val revealedCharacter: PlayerViewDTO? = null
+)
+
+@Serializable
 data class CharacterInputDTO(
     @Serializable(with = UUIDSerializer::class)
     val id: UUID? = null,

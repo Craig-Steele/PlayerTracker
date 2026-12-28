@@ -258,6 +258,17 @@ struct GameStateDTO: Codable, Equatable {
     let players: [PlayerViewDTO]
 }
 
+struct TurnCompleteInputDTO: Codable {
+    let expectedRound: Int
+    let expectedCurrentTurnId: UUID
+}
+
+struct TurnStateUpdateDTO: Codable, Equatable {
+    let round: Int
+    let currentTurnId: UUID?
+    let revealedCharacter: PlayerViewDTO?
+}
+
 struct CharacterInputDTO: Codable {
     let id: UUID?
     let campaignName: String?

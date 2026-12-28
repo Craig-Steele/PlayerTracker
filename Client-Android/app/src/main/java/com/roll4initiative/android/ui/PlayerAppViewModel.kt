@@ -260,10 +260,23 @@ class PlayerAppViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             val api = getApiService() ?: return@launch
             try {
-                api.completeTurn()
+                val state = gameState ?: run {
+                    refreshAll(showStatus = false)
+                    return@launch
+                }
+                val currentTurnId = state.currentTurnId ?: run {
+                    refreshAll(showStatus = false)
+                    return@launch
+                }
+                api.completeTurn(TurnCompleteInputDTO(state.round, currentTurnId))
                 statusMessage = "Turn advanced."
                 refreshAll(showStatus = false)
             } catch (e: Exception) {
+                if (e is retrofit2.HttpException && e.code() == 409) {
+                    statusMessage = "The turn changed on another device. State refreshed."
+                    refreshAll(showStatus = false)
+                    return@launch
+                }
                 statusMessage = e.localizedMessage ?: "Error completing turn"
             }
         }

@@ -107,8 +107,12 @@ struct APIClient {
         )
     }
 
-    func completeTurn() async throws -> GameStateDTO {
-        try await send("turn-complete", method: "POST", body: Optional<Data>.none)
+    func completeTurn(expectedRound: Int, expectedCurrentTurnId: UUID) async throws -> TurnStateUpdateDTO {
+        try await send(
+            "turn-complete",
+            method: "POST",
+            body: TurnCompleteInputDTO(expectedRound: expectedRound, expectedCurrentTurnId: expectedCurrentTurnId)
+        )
     }
 
     func updatePartyTreasure(items: [InventoryEntryDTO], currency: [CurrencyAmountDTO]? = nil) async throws -> CampaignStateDTO {

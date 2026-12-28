@@ -33,5 +33,5 @@ interface ApiService {
     suspend fun deleteCharacter(@Path("id") id: String)
 
     @POST("turn-complete")
-    suspend fun completeTurn(): GameStateDTO
+    suspend fun completeTurn(@Body input: TurnCompleteInputDTO): TurnStateUpdateDTO
 }

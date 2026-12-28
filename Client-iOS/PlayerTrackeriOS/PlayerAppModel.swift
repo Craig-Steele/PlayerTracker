@@ -441,11 +441,23 @@ final class PlayerAppModel {
         isCompletingTurn = true
         defer { isCompletingTurn = false }
         do {
+            guard let gameState, let currentTurnId = gameState.currentTurnId else {
+                await refreshAll(showStatus: false)
+                return
+            }
             let client = try APIClient(baseURLString: serverURLString, playerSessionToken: playerSessionToken)
-            _ = try await client.completeTurn()
+            _ = try await client.completeTurn(
+                expectedRound: gameState.round,
+                expectedCurrentTurnId: currentTurnId
+            )
             statusMessage = "Turn advanced."
             await refreshAll(showStatus: false)
         } catch {
+            if case APIClientError.serverError(409) = error {
+                await refreshAll(showStatus: false)
+                statusMessage = "The turn changed on another device. State refreshed."
+                return
+            }
             if await handleRemovedPlayerSessionError(error) {
                 return
             }

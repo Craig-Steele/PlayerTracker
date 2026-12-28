@@ -2291,12 +2291,15 @@ struct ServerRoutesTests {
         let turnCompleteResponse = try await tester.sendRequest(
             .POST,
             "/turn-complete",
-            headers: ["Cookie": "roll4_player_session=\(refereeSession)"]
+            headers: ["Cookie": "roll4_player_session=\(refereeSession)"],
+            body: ByteBuffer(data: try JSONEncoder().encode(TurnCompleteInput(
+                expectedRound: startedState.round,
+                expectedCurrentTurnId: try XCTUnwrap(startedState.currentTurnId)
+            )))
         )
         XCTAssertEqual(turnCompleteResponse.status, .ok)
-        let nextState = try turnCompleteResponse.content.decode(GameState.self)
-        XCTAssertEqual(nextState.encounterState, .active)
-        XCTAssertEqual(nextState.currentTurnName, "Hero")
+        let nextState = try turnCompleteResponse.content.decode(TurnStateUpdate.self)
+        XCTAssertEqual(nextState.currentTurnId, startedState.currentTurnId)
         XCTAssertEqual(nextState.round, 2)
 
         let suspendResponse = try await tester.sendRequest(
@@ -2594,6 +2597,60 @@ struct ServerRoutesTests {
         XCTAssertEqual(restoredCampaign.id, playerSession.session.campaign.id)
 
         try await app2.asyncShutdown()
+    }
+
+    @Test
+    func testCharacterMaximumHealthPersistsAfterFiveSecondDebounce() async throws {
+        let tester = try await makeTester()
+        guard let app = Self.environmentKeeper.current?.app else {
+            XCTFail("Test application was not retained.")
+            return
+        }
+        let playerSession = try await join(displayName: "Player", in: tester)
+        let initialPayload = CharacterInput(
+            ownerName: "Player",
+            name: "Debounced Hero",
+            stats: [StatEntry(key: "HP", current: 7, max: 10)]
+        )
+        let character = try await createMemberCharacter(
+            in: tester,
+            cookieToken: playerSession.cookieToken,
+            payload: initialPayload
+        )
+
+        let updatedPayload = CharacterInput(
+            id: character.id,
+            ownerName: "Player",
+            name: "Debounced Hero",
+            stats: [StatEntry(key: "HP", current: 7, max: 18)]
+        )
+        let updateResponse = try await tester.sendRequest(
+            .PATCH,
+            "/campaigns/\(playerSession.session.campaign.id.uuidString)/me/characters/\(character.id.uuidString)",
+            headers: HTTPHeaders([
+                ("Content-Type", "application/json"),
+                ("Cookie", "roll4_player_session=\(playerSession.cookieToken)")
+            ]),
+            body: ByteBuffer(data: try JSONEncoder().encode(updatedPayload))
+        )
+        XCTAssertEqual(updateResponse.status, .ok)
+
+        func persistedHPMax() async throws -> Int? {
+            let characters = try await DatabasePersistence.loadCharacters(
+                campaignID: playerSession.session.campaign.id,
+                campaignName: playerSession.session.campaign.name,
+                on: app.db
+            )
+            return characters.first(where: { $0.id == character.id })?
+                .stats["HP"]?.max
+        }
+
+        try await Task.sleep(for: .seconds(2))
+        let maxBeforeDebounce = try await persistedHPMax()
+        XCTAssertEqual(maxBeforeDebounce, 10)
+        try await Task.sleep(for: .seconds(4))
+        let maxAfterDebounce = try await persistedHPMax()
+        XCTAssertEqual(maxAfterDebounce, 18)
     }
 
     @Test

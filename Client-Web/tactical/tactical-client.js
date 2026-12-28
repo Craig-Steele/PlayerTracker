@@ -91,7 +91,6 @@ const TacticalClient = (() => {
         };
         events.addEventListener('snapshot', refresh);
         events.addEventListener('campaign-updated', refresh);
-        events.addEventListener('turn-changed', refresh);
         events.addEventListener('map-changed', refresh);
         events.addEventListener('player-placement-changed', refresh);
         events.addEventListener('state-updated', refresh);

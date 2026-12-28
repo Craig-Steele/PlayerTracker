@@ -482,7 +482,8 @@ func publishCampaignUpdate(
     userStore: UserStore,
     eventHub: CampaignEventHub,
     event: String = "campaign-updated",
-    flushCharacterChanges: Bool = false
+    flushCharacterChanges: Bool = false,
+    turnUpdate: TurnStateUpdate? = nil
 ) async {
     let characterRevisions = await userStore.pendingCharacterBroadcastRevisions(campaignName: campaign.name)
     let isEncounterTransition = event == "encounter-start" || event == "encounter-resume" || event == "initiative-start"
@@ -491,17 +492,32 @@ func publishCampaignUpdate(
         return
     }
     let pendingEvent = await userStore.pendingCharacterBroadcastEvent(campaignName: campaign.name)
-    let snapshot = await campaignStreamSnapshot(campaign: campaign, userStore: userStore)
-    await eventHub.publish(
-        campaignID: campaign.id,
-        message: CampaignStreamMessage(event: event, snapshot: snapshot)
-    )
-    if !characterRevisions.isEmpty || pendingEvent?.event == event {
+    if let turnUpdate {
+        await eventHub.publish(
+            campaignID: campaign.id,
+            message: CampaignStreamMessage(event: event, turnUpdate: turnUpdate)
+        )
+    } else {
+        let snapshot = await campaignStreamSnapshot(campaign: campaign, userStore: userStore)
+        await eventHub.publish(
+            campaignID: campaign.id,
+            message: CampaignStreamMessage(event: event, snapshot: snapshot)
+        )
+    }
+    let revisionsToMark: [UUID: UInt64]
+    if let revealedID = turnUpdate?.revealedCharacter?.id {
+        revisionsToMark = characterRevisions.filter { $0.key == revealedID }
+    } else if turnUpdate != nil {
+        revisionsToMark = [:]
+    } else {
+        revisionsToMark = characterRevisions
+    }
+    if !revisionsToMark.isEmpty || (turnUpdate == nil && pendingEvent?.event == event) {
         await userStore.markCharacterBroadcasted(
-            characterRevisions,
+            revisionsToMark,
             campaignName: campaign.name,
             event: event,
-            eventSequence: pendingEvent?.event == event ? pendingEvent?.sequence : nil
+            eventSequence: turnUpdate == nil && pendingEvent?.event == event ? pendingEvent?.sequence : nil
         )
     }
 }
@@ -895,8 +911,16 @@ func routes(
                     case .heartbeat:
                         try await writer.writeBuffer(ByteBuffer(string: ": keepalive\n\n"))
                     case .value(let message):
+                        let payload: String
+                        if let turnUpdate = message.turnUpdate {
+                            payload = try serverSentEvent(event: message.event, payload: turnUpdate)
+                        } else if let snapshot = message.snapshot {
+                            payload = try serverSentEvent(event: message.event, payload: snapshot)
+                        } else {
+                            continue
+                        }
                         try await writer.writeBuffer(
-                            ByteBuffer(string: try serverSentEvent(event: message.event, payload: message.snapshot))
+                            ByteBuffer(string: payload)
                         )
                     }
                 }
@@ -1159,7 +1183,7 @@ func routes(
     }
 
     // POST /turn-complete - advance to next turn
-    app.post("turn-complete") { req async throws -> GameState in
+    app.post("turn-complete") { req async throws -> TurnStateUpdate in
         logConnection(req, action: "turn-complete")
         let (campaign, _) = try await requireActiveCampaignParticipantSession(req, campaignStore: campaignStore)
         let campaignName = campaign.name
@@ -1167,21 +1191,24 @@ func routes(
         guard encounterState == .active else {
             throw Abort(.conflict, reason: "Encounter is not active.")
         }
-        let state = await userStore.nextTurn(
+        let input = try req.content.decode(TurnCompleteInput.self)
+        let update = try await userStore.nextTurn(
             campaignName: campaignName,
-            includeHidden: false,
-            encounterState: encounterState
+            encounterState: encounterState,
+            expectedRound: input.expectedRound,
+            expectedCurrentTurnID: input.expectedCurrentTurnId
         )
         await publishCampaignUpdate(
             campaign: campaign,
             userStore: userStore,
             eventHub: eventHub,
-            event: "turn-changed"
+            event: "turn-changed",
+            turnUpdate: update
         )
-        return state
+        return update
     }
 
-    app.post("turn-set", ":id") { req async throws -> GameState in
+    app.post("turn-set", ":id") { req async throws -> TurnStateUpdate in
         guard let idString = req.parameters.get("id"),
               let id = UUID(uuidString: idString) else {
             throw Abort(.badRequest)
@@ -1193,7 +1220,7 @@ func routes(
         guard encounterState == .active else {
             throw Abort(.conflict, reason: "Encounter is not active.")
         }
-        let state = await userStore.setCurrentTurn(
+        let update = await userStore.setCurrentTurn(
             campaignName: campaignName,
             characterId: id,
             encounterState: encounterState
@@ -1202,9 +1229,10 @@ func routes(
             campaign: campaign,
             userStore: userStore,
             eventHub: eventHub,
-            event: "turn-changed"
+            event: "turn-changed",
+            turnUpdate: update
         )
-        return state
+        return update
     }
 
     app.post("encounter", "new") { req async throws -> GameState in

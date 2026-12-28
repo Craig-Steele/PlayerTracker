@@ -1217,15 +1217,18 @@ actor UserStore {
         return view(from: state.character)
     }
 
-    func setCurrentTurn(campaignName: String, characterId: UUID, encounterState: EncounterState) async -> GameState {
+    func setCurrentTurn(campaignName: String, characterId: UUID, encounterState: EncounterState) async -> TurnStateUpdate {
         guard var target = storage[characterId], target.campaignName == campaignName else {
-            return await state(campaignName: campaignName, includeHidden: true, encounterState: encounterState)
+            let turnState = turnState(for: campaignName)
+            return TurnStateUpdate(round: turnState.roundIndex, currentTurnId: turnState.currentTurnID, revealedCharacter: nil)
         }
 
+        var revealedCharacter: PlayerView?
         if target.isHidden {
             target.isHidden = false
             target.revealOnTurn = false
             storeCharacter(target.character)
+            revealedCharacter = view(from: target.character)
         }
 
         let candidates = sortedStates(
@@ -1240,7 +1243,12 @@ actor UserStore {
             saveTurnState(turnState, for: campaignName)
         }
 
-        return await state(campaignName: campaignName, includeHidden: true, encounterState: encounterState)
+        let turnState = turnState(for: campaignName)
+        return TurnStateUpdate(
+            round: turnState.roundIndex,
+            currentTurnId: turnState.currentTurnID,
+            revealedCharacter: revealedCharacter
+        )
     }
 
     private func view(from state: CharacterState) -> PlayerView {
@@ -1516,25 +1524,28 @@ actor UserStore {
         )
     }
 
-    func nextTurn(campaignName: String, includeHidden: Bool, encounterState: EncounterState) async -> GameState {
+    func nextTurn(
+        campaignName: String,
+        encounterState: EncounterState,
+        expectedRound: Int,
+        expectedCurrentTurnID: UUID
+    ) async throws -> TurnStateUpdate {
         currentEncounterState = encounterState
-        var players = sortedViews(campaignName: campaignName, includeHidden: includeHidden)
         let turnCandidates = visibleTurnCandidates(campaignName: campaignName)
         var turnState = turnState(for: campaignName)
         alignTurnStateToCurrentTurnID(turnState: &turnState, candidates: turnCandidates)
+
+        guard turnState.roundIndex == expectedRound,
+              turnState.currentTurnID == expectedCurrentTurnID else {
+            throw Abort(.conflict, reason: "The active turn has already changed. Refresh and try again.")
+        }
 
         if turnCandidates.isEmpty {
             turnState.roundIndex = 1
             turnState.turnIndex = 0
             turnState.currentTurnID = nil
             saveTurnState(turnState, for: campaignName)
-            return GameState(
-                round: turnState.roundIndex,
-                encounterState: encounterState,
-                currentTurnId: nil,
-                currentTurnName: nil,
-                players: players
-            )
+            return TurnStateUpdate(round: turnState.roundIndex, currentTurnId: nil, revealedCharacter: nil)
         }
 
         if turnState.turnIndex + 1 >= turnCandidates.count {
@@ -1548,36 +1559,25 @@ actor UserStore {
            !advanceTurnStatePastAutoSkip(&turnState, candidates: turnCandidates) {
             turnState.currentTurnID = nil
             saveTurnState(turnState, for: campaignName)
-            return GameState(
-                round: turnState.roundIndex,
-                encounterState: encounterState,
-                currentTurnId: nil,
-                currentTurnName: nil,
-                players: players
-            )
+            return TurnStateUpdate(round: turnState.roundIndex, currentTurnId: nil, revealedCharacter: nil)
         }
 
         guard turnState.turnIndex < turnCandidates.count else {
-            return GameState(
-                round: turnState.roundIndex,
-                encounterState: encounterState,
-                currentTurnId: nil,
-                currentTurnName: nil,
-                players: players
-            )
+            return TurnStateUpdate(round: turnState.roundIndex, currentTurnId: nil, revealedCharacter: nil)
         }
         let currentPlayer = turnCandidates[turnState.turnIndex]
+        var revealedCharacter: PlayerView?
         if currentPlayer.isHidden && currentPlayer.revealOnTurn {
             var updated = currentPlayer
             updated.isHidden = false
             updated.revealOnTurn = false
             storeCharacter(updated)
-            players = sortedViews(campaignName: campaignName, includeHidden: includeHidden)
+            revealedCharacter = view(from: updated)
         }
 
         turnState.currentTurnID = currentPlayer.id
         saveTurnState(turnState, for: campaignName)
-        let currentView = view(from: currentPlayer)
+        let currentView = view(from: revealedCharacter == nil ? currentPlayer : (storage[currentPlayer.id]?.character ?? currentPlayer))
         if campaignName == currentCampaignName {
             do {
                 try await persistConfiguredCampaignEncounter(currentTurnID: currentView.id)
@@ -1585,12 +1585,10 @@ actor UserStore {
                 print("Failed to persist next turn state:", error)
             }
         }
-        return GameState(
+        return TurnStateUpdate(
             round: turnState.roundIndex,
-            encounterState: encounterState,
             currentTurnId: currentView.id,
-            currentTurnName: currentView.name,
-            players: players
+            revealedCharacter: revealedCharacter
         )
     }
 }
