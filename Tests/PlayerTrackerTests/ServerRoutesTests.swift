@@ -2291,7 +2291,10 @@ struct ServerRoutesTests {
         let turnCompleteResponse = try await tester.sendRequest(
             .POST,
             "/turn-complete",
-            headers: ["Cookie": "roll4_player_session=\(refereeSession)"],
+            headers: [
+                "Cookie": "roll4_player_session=\(refereeSession)",
+                "Content-Type": "application/json"
+            ],
             body: ByteBuffer(data: try JSONEncoder().encode(TurnCompleteInput(
                 expectedRound: startedState.round,
                 expectedCurrentTurnId: try XCTUnwrap(startedState.currentTurnId)

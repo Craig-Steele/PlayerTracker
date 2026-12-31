@@ -5,7 +5,7 @@ import Testing
 @Suite("User Store")
 struct UserStoreTests {
     @Test("active state skips auto-skip characters")
-    func activeStateSkipsAutoSkipCharacters() async {
+    func activeStateSkipsAutoSkipCharacters() async throws {
         let store = UserStore()
         let campaignName = "Auto Skip"
         let skipped = await addCharacter(

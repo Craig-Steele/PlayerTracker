@@ -304,8 +304,8 @@ struct AuthRoutesTests {
             headers: ["Content-Type": "application/json"],
             body: ByteBuffer(data: try JSONEncoder().encode(loginPayload))
         )
-        let cookie = try #require(loginResponse.headers.first(name: .setCookie))
-        let token = try #require(cookie.split(separator: ";").first?.split(separator: "=").last)
+        #expect(loginResponse.status == .ok)
+        let token = try #require(cookieValue(named: "roll4_session", from: loginResponse.headers))
 
         let response = try await sendRequest(
             tester,
