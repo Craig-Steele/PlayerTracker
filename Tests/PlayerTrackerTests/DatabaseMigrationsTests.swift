@@ -1,7 +1,7 @@
-import SQLite3
 import FluentSQLiteDriver
 import Vapor
 import Testing
+import SQLKit
 @testable import PlayerTracker
 
 @Suite("Database Migrations")
@@ -117,31 +117,24 @@ struct DatabaseMigrationsTests {
         let databaseFileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("roll4initiative-migration-\(UUID().uuidString).sqlite3")
 
-        try createLegacyDatabase(
-            at: databaseFileURL,
+        app.databases.use(.sqlite(.file(databaseFileURL.path)), as: .sqlite)
+        try await createLegacyDatabase(
+            on: app.db,
             legacyPlayerSessionSchema: withLegacyPlayerSessionSchema,
             legacyCampaignSchema: withLegacyCampaignSchema
         )
 
-        app.databases.use(.sqlite(.file(databaseFileURL.path)), as: .sqlite)
         return app
     }
 
     private func createLegacyDatabase(
-        at url: URL,
+        on database: any Database,
         legacyPlayerSessionSchema: Bool,
         legacyCampaignSchema: Bool
-    ) throws {
-        try FileManager.default.createDirectory(
-            at: url.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-
-        var db: OpaquePointer?
-        guard sqlite3_open(url.path, &db) == SQLITE_OK, let db else {
-            throw LegacySQLiteError.openFailed
+    ) async throws {
+        guard let sqlDatabase = database as? any SQLDatabase else {
+            throw Abort(.internalServerError, reason: "Expected a SQL database for migration tests.")
         }
-        defer { sqlite3_close(db) }
 
         let playerSessionColumns = legacyPlayerSessionSchema
             ? """
@@ -199,9 +192,7 @@ struct DatabaseMigrationsTests {
               );
               """
 
-        let createSQL = """
-        \(campaignColumns)
-        \(playerSessionColumns)
+        let characterColumns = """
         CREATE TABLE IF NOT EXISTS characters (
             id UUID PRIMARY KEY,
             campaign_id UUID NOT NULL,
@@ -217,28 +208,11 @@ struct DatabaseMigrationsTests {
             reveal_on_turn BOOL NOT NULL,
             created_at REAL,
             updated_at REAL
-        );
+        )
         """
 
-        var errorMessage: UnsafeMutablePointer<CChar>?
-        guard sqlite3_exec(db, createSQL, nil, nil, &errorMessage) == SQLITE_OK else {
-            let message = errorMessage.map { String(cString: $0) } ?? "unknown SQLite error"
-            sqlite3_free(errorMessage)
-            throw LegacySQLiteError.createFailed(message)
-        }
-    }
-}
-
-private enum LegacySQLiteError: Error, CustomStringConvertible {
-    case openFailed
-    case createFailed(String)
-
-    var description: String {
-        switch self {
-        case .openFailed:
-            return "Unable to open temporary SQLite database."
-        case .createFailed(let message):
-            return "Unable to create legacy SQLite schema: \(message)"
-        }
+        try await sqlDatabase.raw(SQLQueryString(campaignColumns)).run()
+        try await sqlDatabase.raw(SQLQueryString(playerSessionColumns)).run()
+        try await sqlDatabase.raw(SQLQueryString(characterColumns)).run()
     }
 }
