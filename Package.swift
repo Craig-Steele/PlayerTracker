@@ -17,13 +17,6 @@ let package = Package(
         .package(url: "https://github.com/vapor/sql-kit.git", from: "3.36.0"),
     ],
     targets: [
-        .systemLibrary(
-            name: "SQLite3",
-            providers: [
-                .apt(["libsqlite3-dev"]),
-                .brew(["sqlite3"])
-            ]
-        ),
         .executableTarget(
             name: "PlayerTracker",
             dependencies: [
@@ -43,7 +36,6 @@ let package = Package(
             name: "PlayerTrackerTests",
             dependencies: [
                 "PlayerTracker",
-                "SQLite3",
                 .product(name: "VaporTesting", package: "vapor"),
                 .product(name: "XCTVapor", package: "vapor"),
                 .product(name: "SQLKit", package: "sql-kit")
