@@ -16,6 +16,13 @@ let package = Package(
         .package(url: "https://github.com/vapor/fluent-sqlite-driver.git", from: "4.9.0"),
     ],
     targets: [
+        .systemLibrary(
+            name: "SQLite3",
+            providers: [
+                .apt(["libsqlite3-dev"]),
+                .brew(["sqlite3"])
+            ]
+        ),
         .executableTarget(
             name: "PlayerTracker",
             dependencies: [
@@ -34,6 +41,7 @@ let package = Package(
             name: "PlayerTrackerTests",
             dependencies: [
                 "PlayerTracker",
+                "SQLite3",
                 .product(name: "VaporTesting", package: "vapor"),
                 .product(name: "XCTVapor", package: "vapor")
             ],
