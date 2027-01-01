@@ -715,18 +715,24 @@ actor UserStore {
         return view(from: state)
     }
 
-    func performDatabaseActionAndReplaceCharacterState(
-        _ state: CharacterState,
-        action: () async throws -> Void
-    ) async throws -> PlayerView {
+    func performDatabaseActionAndMutateCharacterState(
+        id: UUID,
+        campaignName: String,
+        transform: @Sendable (CharacterState) throws -> (character: CharacterState, relatedItems: [InventoryEntry]),
+        action: (CharacterState, [InventoryEntry]) async throws -> Void
+    ) async throws -> (character: PlayerView, relatedItems: [InventoryEntry]) {
         try await performDatabaseAction {
-            try await action()
-            storeCharacter(state)
-            if var stored = storage[state.id] {
-                stored.persistedRevision = stored.revision
-                storage[state.id] = stored
+            guard let stored = storage[id], stored.campaignName == campaignName else {
+                throw Abort(.notFound, reason: "Character not found.")
             }
-            return view(from: storage[state.id]?.character ?? state)
+            let result = try transform(stored.character)
+            try await action(result.character, result.relatedItems)
+            storeCharacter(result.character)
+            if var updated = storage[id] {
+                updated.persistedRevision = updated.revision
+                storage[id] = updated
+            }
+            return (view(from: storage[id]?.character ?? result.character), result.relatedItems)
         }
     }
 
@@ -734,51 +740,53 @@ actor UserStore {
         id: UUID,
         campaignName: String,
         operations: [InventoryListOperation]
-    ) throws -> PlayerView {
-        guard let stored = storage[id], stored.campaignName == campaignName else {
-            throw Abort(.notFound, reason: "Character not found.")
-        }
-        var inventory = stored.inventory
-        for operation in operations {
-            switch operation.action {
-            case "upsert":
-                guard let entry = operation.entry, let itemID = entry.id,
-                      operation.itemId == nil || operation.itemId == itemID else {
-                    throw Abort(.badRequest, reason: "An upsert operation requires an item entry with a matching id.")
-                }
-                let name = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !name.isEmpty else {
-                    throw Abort(.badRequest, reason: "Inventory item name is required.")
-                }
-                let normalized = InventoryEntry(
-                    id: itemID,
-                    name: name,
-                    quantity: max(1, entry.quantity),
-                    value: entry.value,
-                    weight: entry.weight,
-                    url: normalizedInventoryText(entry.url),
-                    category: normalizedInventoryText(entry.category),
-                    containerId: entry.containerId,
-                    isContainer: entry.isContainer
-                )
-                if let index = inventory.firstIndex(where: { $0.id == itemID }) {
-                    inventory[index] = normalized
-                } else {
-                    inventory.append(normalized)
-                }
-            case "remove":
-                guard let itemID = operation.itemId else {
-                    throw Abort(.badRequest, reason: "A remove operation requires an item id.")
-                }
-                inventory.removeAll { $0.id == itemID }
-            default:
-                throw Abort(.badRequest, reason: "Inventory operation must be 'upsert' or 'remove'.")
+    ) async throws -> PlayerView {
+        try await performDatabaseAction {
+            guard let stored = storage[id], stored.campaignName == campaignName else {
+                throw Abort(.notFound, reason: "Character not found.")
             }
+            var inventory = stored.inventory
+            for operation in operations {
+                switch operation.action {
+                case "upsert":
+                    guard let entry = operation.entry, let itemID = entry.id,
+                          operation.itemId == nil || operation.itemId == itemID else {
+                        throw Abort(.badRequest, reason: "An upsert operation requires an item entry with a matching id.")
+                    }
+                    let name = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !name.isEmpty else {
+                        throw Abort(.badRequest, reason: "Inventory item name is required.")
+                    }
+                    let normalized = InventoryEntry(
+                        id: itemID,
+                        name: name,
+                        quantity: max(1, entry.quantity),
+                        value: entry.value,
+                        weight: entry.weight,
+                        url: normalizedInventoryText(entry.url),
+                        category: normalizedInventoryText(entry.category),
+                        containerId: entry.containerId,
+                        isContainer: entry.isContainer
+                    )
+                    if let index = inventory.firstIndex(where: { $0.id == itemID }) {
+                        inventory[index] = normalized
+                    } else {
+                        inventory.append(normalized)
+                    }
+                case "remove":
+                    guard let itemID = operation.itemId else {
+                        throw Abort(.badRequest, reason: "A remove operation requires an item id.")
+                    }
+                    inventory.removeAll { $0.id == itemID }
+                default:
+                    throw Abort(.badRequest, reason: "Inventory operation must be 'upsert' or 'remove'.")
+                }
+            }
+            var updated = stored.character
+            updated.inventory = inventory
+            storeCharacter(updated)
+            return view(from: storage[id]!.character)
         }
-        var updated = stored.character
-        updated.inventory = inventory
-        storeCharacter(updated)
-        return view(from: storage[id]!.character)
     }
 
     private func normalizedInventoryText(_ value: String?) -> String? {

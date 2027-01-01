@@ -3422,39 +3422,24 @@ const preferPlayerView = viewMode === 'player' || playerPath;
       }
       quantity = selectedQuantity;
     }
-    const originalInventory = currentInventory.map((item) => inventoryTransferHelpers.normalizeTransferEntry(item));
-    const originalPartyTreasure = currentPartyTreasure.map((item) => partyTreasureHelpers.normalizeInventoryEntry(item));
-    const transfer = inventoryTransferHelpers.transferEntry({
-      sourceItems: currentInventory,
-      destinationItems: currentPartyTreasure,
-      entryId: rowData.id,
-      quantity,
-      mapTransferredEntry: (item) => ({
-        ...item,
-        containerId: null,
-        isContainer: false
-      }),
-      removeFromSource: true
-    });
-    if (!transfer.transferredEntry) {
-      return;
-    }
+    const character = myCharacters.find((item) => item.id === inventoryEditorCharacterId);
+    if (!character) return;
     try {
-      const updatedCampaign = await savePartyTreasureItems(transfer.destinationItems);
-      if (!updatedCampaign) {
-        return;
-      }
-      const savedCharacter = await saveInventoryItems(transfer.sourceItems);
-      if (!savedCharacter) {
-        currentPartyTreasure = originalPartyTreasure;
-        await savePartyTreasureItems(originalPartyTreasure);
-        await loadState();
-        return;
-      }
-      currentInventory = Array.isArray(savedCharacter.inventory) ? savedCharacter.inventory : transfer.sourceItems;
+      await ensurePlayerSessionId();
+      const response = await fetch('/campaign/party-treasure/deposit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ characterId: character.id, itemId: rowData.id, quantity })
+      });
+      if (!response.ok) throw new Error(await responseErrorMessage(response));
+      const updatedCampaign = await response.json();
       currentPartyTreasure = Array.isArray(updatedCampaign?.partyTreasure)
         ? updatedCampaign.partyTreasure
-        : transfer.destinationItems;
+        : currentPartyTreasure;
+      await refreshCharacterState(getOwnerName());
+      await loadState();
+      const updatedCharacter = myCharacters.find((item) => item.id === character.id);
+      currentInventory = Array.isArray(updatedCharacter?.inventory) ? updatedCharacter.inventory : [];
       buildInventoryFields(currentInventory);
       buildPartyTreasureFields(currentPartyTreasure);
       setSelectedInventoryRow(findInventoryRowById(rowData.id || '') || getInventoryPanelRows()[0] || null);
@@ -3464,9 +3449,6 @@ const preferPlayerView = viewMode === 'player' || playerPath;
           : `Sent ${entry.name || 'Item'} to party treasure.`;
       }
     } catch (err) {
-      currentPartyTreasure = originalPartyTreasure;
-      await savePartyTreasureItems(originalPartyTreasure);
-      await loadState();
       if (statusDiv) {
         statusDiv.textContent = `Send to party treasure failed: ${err instanceof Error ? err.message : String(err)}`;
       }

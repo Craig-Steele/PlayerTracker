@@ -85,7 +85,7 @@ struct CurrencyAmount: Content, Equatable {
     let amount: Int
 }
 
-struct InventoryEntry: Content, Equatable {
+struct InventoryEntry: Content, Equatable, Sendable {
     let id: UUID?
     let name: String
     let quantity: Int
@@ -418,7 +418,13 @@ struct PartyTreasureClaimInput: Content {
     }
 }
 
-struct CharacterState: Equatable {
+struct PartyTreasureDepositInput: Content {
+    let characterId: UUID
+    let itemId: UUID
+    let quantity: Int
+}
+
+struct CharacterState: Equatable, Sendable {
     let id: UUID
     var campaignName: String
     var ownerId: UUID

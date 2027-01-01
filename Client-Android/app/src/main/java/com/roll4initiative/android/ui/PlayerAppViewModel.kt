@@ -15,11 +15,14 @@ import com.playertracker.android.models.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
 import retrofit2.Retrofit
+import retrofit2.Response
 import java.util.*
 
 private val android.content.Context.dataStore by preferencesDataStore(name = "settings")
@@ -32,6 +35,7 @@ class PlayerAppViewModel(application: Application) : AndroidViewModel(applicatio
     var serverURLString by mutableStateOf(DEFAULT_SERVER_URL)
     var playerName by mutableStateOf("")
     var ownerId by mutableStateOf(UUID.randomUUID())
+    var playerSession by mutableStateOf<PlayerSessionDTO?>(null)
 
     var campaign by mutableStateOf<CampaignStateDTO?>(null)
     var ruleSet by mutableStateOf<RuleSetLibraryDTO?>(null)
@@ -42,10 +46,13 @@ class PlayerAppViewModel(application: Application) : AndroidViewModel(applicatio
     var lastError by mutableStateOf<String?>(null)
 
     private var refreshJob: Job? = null
+    private val refreshMutex = Mutex()
 
     private val serverURLKey = stringPreferencesKey("android.serverURL")
     private val playerNameKey = stringPreferencesKey("android.playerName")
     private val ownerIdKey = stringPreferencesKey("android.ownerId")
+    private val playerSessionTokenKey = stringPreferencesKey("android.playerSessionToken")
+    private var playerSessionToken: String? = null
 
     init {
         viewModelScope.launch {
@@ -60,6 +67,7 @@ class PlayerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 ownerId = fresh
                 context.dataStore.edit { it[ownerIdKey] = fresh.toString() }
             }
+            playerSessionToken = prefs[playerSessionTokenKey]
             connect()
         }
     }
@@ -129,8 +137,18 @@ class PlayerAppViewModel(application: Application) : AndroidViewModel(applicatio
             
             val logging = HttpLoggingInterceptor().apply {
                 level = HttpLoggingInterceptor.Level.BODY
+                redactHeader("Cookie")
+                redactHeader("Set-Cookie")
             }
             val client = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val request = chain.request().newBuilder().apply {
+                        playerSessionToken?.takeIf { it.isNotBlank() }?.let {
+                            addHeader("Cookie", "roll4_player_session=$it")
+                        }
+                    }.build()
+                    chain.proceed(request)
+                }
                 .addInterceptor(logging)
                 .build()
 
@@ -146,29 +164,44 @@ class PlayerAppViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     suspend fun refreshAll(showStatus: Boolean) {
-        val api = getApiService() ?: return
-        isLoading = true
-        try {
-            val resolvedCampaign = api.fetchCampaign()
-            val resolvedRuleSet = api.fetchConditionLibrary()
-            val resolvedState = api.fetchState()
-            val characters = api.fetchCharacters(ownerId.toString(), resolvedCampaign.name)
+        refreshMutex.withLock {
+            val api = getApiService() ?: return
+            if (playerSessionToken.isNullOrBlank()) {
+                playerSession = null
+                campaign = null
+                gameState = null
+                myCharacters = emptyList()
+                if (showStatus) statusMessage = "Join the campaign to continue."
+                return
+            }
+            isLoading = true
+            try {
+                val resolvedSession = api.fetchPlayerSession()
+                val resolvedCampaign = resolvedSession.campaign
+                val resolvedRuleSet = api.fetchConditionLibrary()
+                val resolvedState = api.fetchState()
+                val characters = api.fetchMyCharacters(resolvedCampaign.id.toString())
 
-            campaign = resolvedCampaign
-            ruleSet = resolvedRuleSet
-            gameState = resolvedState
-            myCharacters = characters
-            lastError = null
-            if (showStatus) {
-                statusMessage = "Connected"
+                playerSession = resolvedSession
+                ownerId = resolvedSession.player.id
+                playerName = resolvedSession.player.displayName
+                campaign = resolvedCampaign
+                ruleSet = resolvedRuleSet
+                gameState = resolvedState
+                myCharacters = characters
+                lastError = null
+                if (showStatus) statusMessage = "Connected"
+            } catch (e: Exception) {
+                if (e is retrofit2.HttpException && (e.code() == 401 || e.code() == 403)) {
+                    playerSessionToken = null
+                    playerSession = null
+                    context.dataStore.edit { it.remove(playerSessionTokenKey) }
+                }
+                lastError = e.localizedMessage
+                if (showStatus || campaign == null) statusMessage = e.localizedMessage ?: "Unknown error"
+            } finally {
+                isLoading = false
             }
-        } catch (e: Exception) {
-            lastError = e.localizedMessage
-            if (showStatus || campaign == null) {
-                statusMessage = e.localizedMessage ?: "Unknown error"
-            }
-        } finally {
-            isLoading = false
         }
     }
 
@@ -182,9 +215,22 @@ class PlayerAppViewModel(application: Application) : AndroidViewModel(applicatio
             }
             try {
                 playerName = trimmedName
-                api.renameOwner(ownerId.toString(), CharacterRenameInputDTO(trimmedName))
+                val response = if (playerSessionToken.isNullOrBlank()) {
+                    api.joinPlayerSession(PlayerJoinInputDTO(trimmedName))
+                } else {
+                    api.renamePlayerSession(PlayerJoinInputDTO(trimmedName))
+                }
+                if (!response.isSuccessful) throw retrofit2.HttpException(response)
+                val token = response.headers()["Set-Cookie"]
+                    ?.split(';')?.firstOrNull()?.substringAfter("roll4_player_session=", "")
+                    ?.takeIf { it.isNotBlank() }
+                if (token != null) {
+                    playerSessionToken = token
+                    context.dataStore.edit { it[playerSessionTokenKey] = token }
+                }
+                playerSession = response.body()
                 saveSettings()
-                statusMessage = "Player name saved."
+                statusMessage = "Joined as $trimmedName."
                 refreshAll(showStatus = false)
             } catch (e: Exception) {
                 statusMessage = e.localizedMessage ?: "Error saving player name"
@@ -234,7 +280,7 @@ class PlayerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     initiativeBonus = initiativeBonus,
                     conditions = draft.selectedConditions.toList().sorted()
                 )
-                api.upsertCharacter(payload)
+                api.createCharacter(currentCampaign.id.toString(), payload)
                 statusMessage = if (draft.id == null) "Character added." else "Character saved."
                 refreshAll(showStatus = false)
             } catch (e: Exception) {
@@ -247,7 +293,8 @@ class PlayerAppViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             val api = getApiService() ?: return@launch
             try {
-                api.deleteCharacter(id.toString())
+                val currentCampaign = campaign ?: return@launch
+                api.deleteMyCharacter(currentCampaign.id.toString(), id.toString())
                 statusMessage = "Character deleted."
                 refreshAll(showStatus = false)
             } catch (e: Exception) {
@@ -283,22 +330,12 @@ class PlayerAppViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun adjustStat(character: PlayerViewDTO, statKey: String, delta: Int) {
-        val draft = CharacterDraft.fromPlayer(character, ruleSet)
-        val stats = draft.stats.toMutableList()
-        val index = stats.indexOfFirst { it.key == statKey }
-        if (index != -1) {
-            val entry = stats[index]
-            val cur = entry.currentValue
-            if (statKey == "TempHP") {
-                stats[index] = entry.copy(current = (cur + delta).coerceAtLeast(0).toString())
-            } else {
-                val max = entry.maxValue
-                val allowNegative = ruleSet?.allowNegativeHealth ?: false
-                val next = if (allowNegative) cur + delta else (cur + delta).coerceAtLeast(0)
-                stats[index] = entry.copy(current = next.coerceAtMost(max).toString())
-            }
-            draft.stats = stats
-            saveCharacter(draft)
+        viewModelScope.launch {
+            val api = getApiService() ?: return@launch
+            try {
+                api.adjustStat(StatAdjustmentInputDTO(character.id, statKey, delta))
+                refreshAll(showStatus = false)
+            } catch (e: Exception) { statusMessage = e.localizedMessage ?: "Error adjusting stat" }
         }
     }
 
@@ -306,21 +343,7 @@ class PlayerAppViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             val api = getApiService() ?: return@launch
             try {
-                val payload = CharacterInputDTO(
-                    id = character.id,
-                    campaignName = campaign?.name,
-                    ownerId = ownerId,
-                    ownerName = character.ownerName,
-                    name = character.name,
-                    initiative = initiative,
-                    stats = character.stats,
-                    revealStats = character.revealStats,
-                    autoSkipTurn = character.autoSkipTurn,
-                    useAppInitiativeRoll = character.useAppInitiativeRoll,
-                    initiativeBonus = character.initiativeBonus,
-                    conditions = character.conditions
-                )
-                api.upsertCharacter(payload)
+                api.updateInitiative(character.id.toString(), CharacterInitiativeInputDTO(initiative))
                 statusMessage = if (initiative == null) "Initiative cleared." else "Initiative set."
                 refreshAll(showStatus = false)
             } catch (e: Exception) {
@@ -333,21 +356,7 @@ class PlayerAppViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             val api = getApiService() ?: return@launch
             try {
-                val payload = CharacterInputDTO(
-                    id = character.id,
-                    campaignName = campaign?.name,
-                    ownerId = ownerId,
-                    ownerName = character.ownerName,
-                    name = character.name,
-                    initiative = character.initiative,
-                    stats = character.stats,
-                    revealStats = character.revealStats,
-                    autoSkipTurn = character.autoSkipTurn,
-                    useAppInitiativeRoll = character.useAppInitiativeRoll,
-                    initiativeBonus = character.initiativeBonus,
-                    conditions = conditions
-                )
-                api.upsertCharacter(payload)
+                api.updateConditions(character.id.toString(), CharacterConditionsInputDTO(conditions))
                 refreshAll(showStatus = false)
             } catch (e: Exception) {
                 lastError = "Failed to update conditions: ${e.message}"
@@ -360,7 +369,142 @@ class PlayerAppViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     val isMyTurn: Boolean
-        get() = gameState?.players?.any { it.ownerId == ownerId && it.id == gameState?.currentTurnId } == true
+        get() = myCharacters.any { it.id == gameState?.currentTurnId }
 
     fun isCurrentTurn(character: PlayerViewDTO) = gameState?.currentTurnId == character.id
+
+    fun claimCharacter(character: PlayerViewDTO) {
+        val currentCampaign = campaign ?: return
+        viewModelScope.launch {
+            try { getApiService()?.claimCharacter(currentCampaign.id.toString(), character.id.toString()); refreshAll(false) }
+            catch (e: Exception) { statusMessage = e.localizedMessage ?: "Could not claim character" }
+        }
+    }
+
+    fun releaseCharacter(character: PlayerViewDTO) {
+        val currentCampaign = campaign ?: return
+        viewModelScope.launch {
+            try { getApiService()?.releaseCharacter(currentCampaign.id.toString(), character.id.toString()); refreshAll(false) }
+            catch (e: Exception) { statusMessage = e.localizedMessage ?: "Could not release character" }
+        }
+    }
+
+    fun saveInventory(character: PlayerViewDTO, items: List<InventoryEntryDTO>) {
+        val currentCampaign = campaign ?: return
+        viewModelScope.launch {
+            try {
+                val ops = inventoryDiff(character.inventory.orEmpty(), items)
+                if (ops.isNotEmpty()) getApiService()?.updateInventory(currentCampaign.id.toString(), character.id.toString(), InventoryListUpdateInputDTO(ops))
+                refreshAll(false)
+            } catch (e: Exception) { statusMessage = e.localizedMessage ?: "Could not save inventory" }
+        }
+    }
+
+    fun saveCharacterCurrency(character: PlayerViewDTO, currency: List<CurrencyAmountDTO>) {
+        val currentCampaign = campaign ?: return
+        viewModelScope.launch {
+            try {
+                getApiService()?.createCharacter(
+                    currentCampaign.id.toString(),
+                    CharacterInputDTO(
+                        id = character.id,
+                        campaignName = currentCampaign.name,
+                        ownerId = ownerId,
+                        ownerName = playerSession?.player?.displayName ?: playerName,
+                        name = character.name,
+                        currency = currency
+                    )
+                )
+                refreshAll(false)
+            } catch (e: Exception) { statusMessage = e.localizedMessage ?: "Could not save character currency" }
+        }
+    }
+
+    fun sendInventoryToTreasure(character: PlayerViewDTO, item: InventoryEntryDTO, quantity: Int) {
+        val itemId = item.id ?: return
+        viewModelScope.launch {
+            try {
+                campaign = getApiService()?.depositInventoryItem(PartyTreasureDepositInputDTO(character.id, itemId, quantity))
+                refreshAll(false)
+                statusMessage = "Sent $quantity ${item.name} to party treasure."
+            } catch (e: Exception) { statusMessage = e.localizedMessage ?: "Could not deposit item" }
+        }
+    }
+
+    fun claimTreasure(character: PlayerViewDTO, item: InventoryEntryDTO, quantity: Int) {
+        val itemId = item.id ?: return
+        viewModelScope.launch {
+            try {
+                campaign = getApiService()?.claimPartyTreasure(PartyTreasureClaimInputDTO(character.id, itemId, quantity))
+                refreshAll(false)
+            } catch (e: Exception) { statusMessage = e.localizedMessage ?: "Could not claim item" }
+        }
+    }
+
+    fun savePartyTreasure(items: List<InventoryEntryDTO>, currency: List<CurrencyAmountDTO>) {
+        val currentCampaign = campaign ?: return
+        viewModelScope.launch {
+            try {
+                val operations = inventoryDiff(currentCampaign.partyTreasure.orEmpty(), items)
+                campaign = getApiService()?.updatePartyTreasure(InventoryListUpdateInputDTO(operations, currency))
+                refreshAll(false)
+            } catch (e: Exception) { statusMessage = e.localizedMessage ?: "Could not save party treasure" }
+        }
+    }
+
+    fun signOut() {
+        viewModelScope.launch {
+            try { getApiService()?.logoutPlayerSession() } catch (_: Exception) { }
+            playerSessionToken = null
+            playerSession = null
+            context.dataStore.edit { it.remove(playerSessionTokenKey) }
+            refreshAll(showStatus = true)
+        }
+    }
+
+    fun rollInitiativeForMyCharacters() {
+        viewModelScope.launch {
+            val candidates = myCharacters.filter { it.initiative == null && it.useAppInitiativeRoll }
+            for (character in candidates) {
+                val roll = DiceLogic.roll(ruleSet?.standardDie ?: "1d20") ?: continue
+                try { getApiService()?.updateInitiative(character.id.toString(), CharacterInitiativeInputDTO((roll + character.initiativeBonus).toDouble())) }
+                catch (e: Exception) { statusMessage = e.localizedMessage ?: "Could not roll initiative"; break }
+            }
+            refreshAll(false)
+        }
+    }
+
+    fun refereeEncounterAction(action: String) {
+        if (playerSession?.player?.isReferee != true) return
+        viewModelScope.launch {
+            try {
+                val api = getApiService() ?: return@launch
+                gameState = when (action) {
+                    "new" -> api.newEncounter()
+                    "start" -> api.startInitiative()
+                    "activate" -> api.forceActivateEncounter()
+                    "suspend" -> api.suspendEncounter()
+                    else -> api.resumeEncounter()
+                }
+                refreshAll(false)
+            } catch (e: Exception) { statusMessage = e.localizedMessage ?: "Encounter update failed" }
+        }
+    }
+
+    fun setCurrentTurn(character: PlayerViewDTO) {
+        if (playerSession?.player?.isReferee != true) return
+        viewModelScope.launch {
+            try { getApiService()?.setCurrentTurn(character.id.toString()); refreshAll(false) }
+            catch (e: Exception) { statusMessage = e.localizedMessage ?: "Could not select turn" }
+        }
+    }
+
+    private fun inventoryDiff(old: List<InventoryEntryDTO>, new: List<InventoryEntryDTO>): List<InventoryListOperationDTO> {
+        val before = old.mapNotNull { it.id?.let { id -> id to it } }.toMap()
+        val after = new.mapNotNull { it.id?.let { id -> id to it } }.toMap()
+        return buildList {
+            before.keys.filterNot(after::containsKey).forEach { add(InventoryListOperationDTO("remove", it)) }
+            after.forEach { (id, entry) -> if (before[id] != entry) add(InventoryListOperationDTO("upsert", id, entry)) }
+        }
+    }
 }

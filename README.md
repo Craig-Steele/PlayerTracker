@@ -1,8 +1,8 @@
 # PlayerTracker
 
-PlayerTracker is a full-stack client-server tabletop RPG tracker started in March 2026. It combines a Vapor console app, browser-based clients, native companion apps, and a tactical Unity client scaffold in a single repository. The server and web client are the active surfaces; the mobile clients remain in the tree while mobile feature work is on hold. The tactical Unity merge is now scaffolded under `Client-Unity/` and `SharedProtocol/`.
+PlayerTracker is a full-stack client-server tabletop RPG tracker started in March 2026. It combines a Vapor console app, browser-based clients, native companion apps, and a tactical Unity client scaffold in a single repository. The server and web client remain the primary surfaces, with iOS player-client parity work active again. The tactical Unity merge is scaffolded under `Client-Unity/` and `SharedProtocol/`.
 
-The current working architecture is a Vapor service running on a Mac and serving browser clients over the local network. There are also native iOS and Android player clients that talk to the same HTTP API, but mobile feature work is currently on hold while server and web client feature work continues.
+The current working architecture is a Vapor service running on a Mac and serving browser clients over the local network. Native iOS and Android player clients also connect to the same HTTP API.
 
 ## Current status
 

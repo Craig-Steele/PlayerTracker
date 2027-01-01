@@ -17,15 +17,33 @@ object UUIDSerializer : KSerializer<UUID> {
 
 @Serializable
 data class CampaignStateDTO(
+    @Serializable(with = UUIDSerializer::class)
+    val id: UUID,
     val name: String,
     val rulesetId: String,
     val rulesetLabel: String,
-    val encounterState: EncounterStateDTO
+    val encounterState: EncounterStateDTO,
+    val currency: List<CurrencyAmountDTO>? = null,
+    val partyTreasure: List<InventoryEntryDTO>? = null
 )
 
 @Serializable
+data class PlayerIdentityDTO(
+    @Serializable(with = UUIDSerializer::class) val id: UUID,
+    @Serializable(with = UUIDSerializer::class) val campaignID: UUID,
+    val displayName: String,
+    val isReferee: Boolean = false
+)
+
+@Serializable
+data class PlayerSessionDTO(val player: PlayerIdentityDTO, val campaign: CampaignStateDTO)
+
+@Serializable
+data class PlayerJoinInputDTO(val displayName: String)
+
+@Serializable
 enum class EncounterStateDTO {
-    new, active, suspended
+    new, rolling, active, suspended
 }
 
 @Serializable
@@ -39,7 +57,19 @@ data class RuleSetLibraryDTO(
     val supportsTempHp: Boolean? = null,
     val allowNegativeHealth: Boolean? = null,
     val license: String? = null,
-    val standardDie: String? = null
+    val standardDie: String? = null,
+    val currency: CurrencySystemDTO? = null
+)
+
+@Serializable
+data class CurrencySystemDTO(val commonCurrencyId: String, val units: List<CurrencyUnitDTO>)
+
+@Serializable
+data class CurrencyUnitDTO(
+    val id: String,
+    val label: String,
+    val symbol: String? = null,
+    val valueInCommonCurrency: Double = 1.0
 )
 
 @Serializable
@@ -66,11 +96,19 @@ data class PlayerViewDTO(
     val name: String,
     val initiative: Double? = null,
     val stats: List<StatEntryDTO>,
-    val revealStats: Boolean,
-    val autoSkipTurn: Boolean,
-    val useAppInitiativeRoll: Boolean,
-    val initiativeBonus: Int,
-    val conditions: List<String>
+    val currency: List<CurrencyAmountDTO>? = null,
+    val inventory: List<InventoryEntryDTO>? = null,
+    val revealStats: Boolean = false,
+    val autoSkipTurn: Boolean = false,
+    val useAppInitiativeRoll: Boolean = true,
+    val initiativeBonus: Int = 0,
+    val conditions: List<String> = emptyList(),
+    @Serializable(with = UUIDSerializer::class) val claimedSessionId: UUID? = null,
+    val claimedDisplayName: String? = null,
+    val isHidden: Boolean = false,
+    val revealOnTurn: Boolean = false,
+    val isReferee: Boolean = false,
+    val isClaimable: Boolean = false
 )
 
 @Serializable
@@ -109,11 +147,68 @@ data class CharacterInputDTO(
     val name: String,
     val initiative: Double? = null,
     val stats: List<StatEntryDTO>? = null,
+    val currency: List<CurrencyAmountDTO>? = null,
     val revealStats: Boolean? = null,
     val autoSkipTurn: Boolean? = null,
     val useAppInitiativeRoll: Boolean? = null,
     val initiativeBonus: Int? = null,
     val conditions: List<String>? = null
+)
+
+@Serializable
+data class CurrencyAmountDTO(val unitId: String, val amount: Int)
+
+@Serializable
+data class InventoryEntryDTO(
+    @Serializable(with = UUIDSerializer::class) val id: UUID? = null,
+    val name: String,
+    val quantity: Int = 1,
+    val value: Double = 0.0,
+    val weight: Double = 0.0,
+    val url: String? = null,
+    val category: String? = null,
+    @Serializable(with = UUIDSerializer::class) val containerId: UUID? = null,
+    val isContainer: Boolean = false
+)
+
+@Serializable
+data class CharacterInitiativeInputDTO(val initiative: Double?)
+
+@Serializable
+data class CharacterConditionsInputDTO(val conditions: List<String>)
+
+@Serializable
+data class StatAdjustmentInputDTO(
+    @Serializable(with = UUIDSerializer::class) val characterId: UUID,
+    val statId: String,
+    val adjustment: Int
+)
+
+@Serializable
+data class PartyTreasureClaimInputDTO(
+    @Serializable(with = UUIDSerializer::class) val characterId: UUID,
+    @Serializable(with = UUIDSerializer::class) val itemId: UUID,
+    val quantity: Int
+)
+
+@Serializable
+data class PartyTreasureDepositInputDTO(
+    @Serializable(with = UUIDSerializer::class) val characterId: UUID,
+    @Serializable(with = UUIDSerializer::class) val itemId: UUID,
+    val quantity: Int
+)
+
+@Serializable
+data class InventoryListOperationDTO(
+    val action: String,
+    @Serializable(with = UUIDSerializer::class) val itemId: UUID? = null,
+    val entry: InventoryEntryDTO? = null
+)
+
+@Serializable
+data class InventoryListUpdateInputDTO(
+    val operations: List<InventoryListOperationDTO>,
+    val currency: List<CurrencyAmountDTO>? = null
 )
 
 @Serializable

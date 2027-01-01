@@ -264,7 +264,7 @@ struct ContentView: View {
             light: UIColor(red: 0.12, green: 0.56, blue: 0.24, alpha: 1.0),
             dark: UIColor(red: 0.52, green: 0.85, blue: 0.62, alpha: 1.0)
         )
-        let canRollInitiativeAll = encounterState == .active
+        let canRollInitiativeAll = encounterState.allowsInitiativeRolls
             && model.myCharacters.contains(where: { $0.initiative == nil })
         let canCompleteTurn = encounterPresentation.shouldShowTurnCompleteButton(
             isMyTurn: model.isMyTurn,
@@ -502,7 +502,7 @@ struct ContentView: View {
         )
         let encounterState = encounterPresentation.effectiveEncounterState
         let isCurrentTurn = encounterState == .active && model.gameState?.currentTurnId == player.id
-        let canRollInitiative = encounterState == .active
+        let canRollInitiative = encounterState.allowsInitiativeRolls
             && model.myCharacters.contains(where: { $0.initiative == nil })
         let displayedInitiative = encounterPresentation.displayedInitiative(player.initiative)
         let isRefereeOwned = player.controllerDisplayName.caseInsensitiveCompare("Referee") == .orderedSame

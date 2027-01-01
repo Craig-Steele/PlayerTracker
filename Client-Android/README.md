@@ -4,12 +4,13 @@ Native Android player client for the PlayerTracker Vapor server, built with Jetp
 
 ## Current scope
 
-- **Feature Parity:** Matches the iOS client's functionality, including initiative tracking, character management, and health status monitoring.
-- **Adaptive Layout:** Supports both portrait and landscape (split-view) orientations, optimized for tablets and phones.
-- **Health Status:** Color-coded health badges based on HP ratios (Full, Slight Damage, Some Damage, Bloodied, Heavily Bloodied, Dead).
-- **Jetpack Compose:** Fully declarative UI using Material 3.
-- **Networking:** Uses Retrofit and Kotlinx Serialization for efficient communication with the Vapor backend.
-- **Security:** Initiative editing is restricted to characters owned by the current player (based on `ownerId`).
+- **Player sessions:** Join and restore the server's cookie-backed player session. The token is persisted locally and sent with API requests.
+- **Character management:** Create and edit characters, adjust stats, conditions, and initiative, and delete characters. Players can claim and release available characters.
+- **Encounter flow:** View initiative order, roll initiative during the roll phase, complete the active turn, and use referee controls to start, force-start, suspend, resume, or reset encounters.
+- **Inventory:** Edit item quantities incrementally, send inventory items to party treasure, and claim treasure for a character.
+- **Adaptive layout:** Supports portrait and landscape layouts for phones and tablets.
+- **Health status:** Shows color-coded health summaries while respecting character stat visibility.
+- **Jetpack Compose:** Uses Material 3, Retrofit, Kotlinx Serialization, and DataStore preferences.
 
 ## Requirements
 

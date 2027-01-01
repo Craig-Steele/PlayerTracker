@@ -90,6 +90,9 @@ fun MainScreen(viewModel: PlayerAppViewModel) {
     var editorDraft by remember { mutableStateOf<CharacterDraft?>(null) }
     var conditionsCharacter by remember { mutableStateOf<PlayerViewDTO?>(null) }
     var initiativeCharacter by remember { mutableStateOf<PlayerViewDTO?>(null) }
+    var inventoryCharacter by remember { mutableStateOf<PlayerViewDTO?>(null) }
+    var currencyCharacter by remember { mutableStateOf<PlayerViewDTO?>(null) }
+    var showingPartyTreasure by remember { mutableStateOf(false) }
 
     Scaffold { padding ->
         val configuration = LocalConfiguration.current
@@ -102,14 +105,20 @@ fun MainScreen(viewModel: PlayerAppViewModel) {
                 .padding(horizontal = 16.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp)
         ) {
-            // Campaign header always spans the full width
-            EncounterCard(
-                viewModel = viewModel,
-                onShowSettings = { showingSettings = true },
-                onAddCharacter = { editorDraft = CharacterDraft.new(viewModel.ruleSet, viewModel.playerName) }
-            )
+            if (viewModel.playerSession == null) {
+                JoinCampaignCard(
+                    viewModel = viewModel,
+                    onShowSettings = { showingSettings = true }
+                )
+            } else {
+                EncounterCard(
+                    viewModel = viewModel,
+                    onShowSettings = { showingSettings = true },
+                    onAddCharacter = { editorDraft = CharacterDraft.new(viewModel.ruleSet, viewModel.playerName) },
+                    onShowTreasure = { showingPartyTreasure = true }
+                )
 
-            if (isLandscape) {
+                if (isLandscape) {
                 Row(
                     modifier = Modifier.fillMaxSize(),
                     horizontalArrangement = Arrangement.spacedBy(24.dp)
@@ -130,10 +139,14 @@ fun MainScreen(viewModel: PlayerAppViewModel) {
                                     viewModel,
                                     onEdit = { editorDraft = CharacterDraft.fromPlayer(character, viewModel.ruleSet) },
                                     onEditConditions = { conditionsCharacter = character },
-                                    onEditInitiative = { initiativeCharacter = character }
+                                    onEditInitiative = { initiativeCharacter = character },
+                                    onInventory = { inventoryCharacter = character },
+                                    onCurrency = { currencyCharacter = character },
+                                    onRelease = { viewModel.releaseCharacter(character) }
                                 )
                             }
                         }
+                        ClaimableCharacterList(viewModel)
                     }
 
                     // Right Column: Initiative
@@ -149,7 +162,7 @@ fun MainScreen(viewModel: PlayerAppViewModel) {
                         )
                     }
                 }
-            } else {
+                } else {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -165,10 +178,14 @@ fun MainScreen(viewModel: PlayerAppViewModel) {
                                 viewModel,
                                 onEdit = { editorDraft = CharacterDraft.fromPlayer(character, viewModel.ruleSet) },
                                 onEditConditions = { conditionsCharacter = character },
-                                onEditInitiative = { initiativeCharacter = character }
+                                onEditInitiative = { initiativeCharacter = character },
+                                onInventory = { inventoryCharacter = character },
+                                onCurrency = { currencyCharacter = character },
+                                onRelease = { viewModel.releaseCharacter(character) }
                             )
                         }
                     }
+                    ClaimableCharacterList(viewModel)
 
                     InitiativeSection(
                         viewModel,
@@ -179,6 +196,7 @@ fun MainScreen(viewModel: PlayerAppViewModel) {
                         Text(lastError, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                     }
                 }
+                }
             }
         }
     }
@@ -187,6 +205,37 @@ fun MainScreen(viewModel: PlayerAppViewModel) {
         SettingsDialog(
             viewModel = viewModel,
             onDismiss = { showingSettings = false }
+        )
+    }
+
+    if (showingPartyTreasure) {
+        PartyTreasureDialog(
+            items = viewModel.campaign?.partyTreasure.orEmpty(),
+            currency = viewModel.campaign?.currency.orEmpty(),
+            currencyUnits = viewModel.ruleSet?.currency?.units.orEmpty(),
+            characters = viewModel.myCharacters,
+            canEdit = viewModel.playerSession?.player?.isReferee == true,
+            onClaim = { character, item -> viewModel.claimTreasure(character, item, 1) },
+            onSave = { items, currency -> viewModel.savePartyTreasure(items, currency) },
+            onDismiss = { showingPartyTreasure = false }
+        )
+    }
+
+    inventoryCharacter?.let { character ->
+        InventoryEditorDialog(
+            character = viewModel.myCharacters.firstOrNull { it.id == character.id } ?: character,
+            onSave = { items -> viewModel.saveInventory(character, items) },
+            onSendToTreasure = { item, quantity -> viewModel.sendInventoryToTreasure(character, item, quantity) },
+            onDismiss = { inventoryCharacter = null }
+        )
+    }
+
+    currencyCharacter?.let { character ->
+        CurrencyEditorDialog(
+            character = viewModel.myCharacters.firstOrNull { it.id == character.id } ?: character,
+            units = viewModel.ruleSet?.currency?.units.orEmpty(),
+            onSave = { currency -> viewModel.saveCharacterCurrency(character, currency) },
+            onDismiss = { currencyCharacter = null }
         )
     }
 
@@ -238,7 +287,8 @@ fun MainScreen(viewModel: PlayerAppViewModel) {
 fun EncounterCard(
     viewModel: PlayerAppViewModel,
     onShowSettings: () -> Unit,
-    onAddCharacter: () -> Unit
+    onAddCharacter: () -> Unit,
+    onShowTreasure: () -> Unit
 ) {
     val campaign = viewModel.campaign
     val gameState = viewModel.gameState
@@ -273,6 +323,7 @@ fun EncounterCard(
                 
                 val currentTurnText = when {
                     gameState?.encounterState == EncounterStateDTO.new -> "New Encounter"
+                    gameState?.encounterState == EncounterStateDTO.rolling -> "Roll Initiative"
                     gameState?.encounterState == EncounterStateDTO.suspended -> "Encounter Suspended"
                     isMyTurn -> "Your turn: ${gameState?.currentTurnName}"
                     gameState?.currentTurnName != null -> "Current turn: ${gameState.currentTurnName}"
@@ -284,6 +335,29 @@ fun EncounterCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = if (isMyTurn) Color.Red else MaterialTheme.colorScheme.onSurface
                 )
+
+                val encounterState = gameState?.encounterState
+                if (encounterState == EncounterStateDTO.rolling || encounterState == EncounterStateDTO.active) {
+                    if (viewModel.myCharacters.any { it.initiative == null && it.useAppInitiativeRoll }) {
+                        TextButton(onClick = { viewModel.rollInitiativeForMyCharacters() }) { Text("Roll my initiative") }
+                    }
+                }
+                if (viewModel.playerSession?.player?.isReferee == true) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(onClick = { viewModel.refereeEncounterAction("new") }) { Text("New") }
+                        when (encounterState) {
+                            EncounterStateDTO.new -> TextButton(onClick = { viewModel.refereeEncounterAction("start") }) { Text("Roll phase") }
+                            EncounterStateDTO.rolling -> TextButton(onClick = { viewModel.refereeEncounterAction("activate") }) { Text("Force start") }
+                            EncounterStateDTO.active -> TextButton(onClick = { viewModel.refereeEncounterAction("suspend") }) { Text("Suspend") }
+                            EncounterStateDTO.suspended -> TextButton(onClick = { viewModel.refereeEncounterAction("resume") }) { Text("Resume") }
+                            null -> Unit
+                        }
+                    }
+                }
+                if (gameState?.encounterState == EncounterStateDTO.active && gameState.currentTurnId != null &&
+                    (isMyTurn || viewModel.playerSession?.player?.isReferee == true)) {
+                    Button(onClick = { viewModel.completeTurn() }) { Text("Turn complete") }
+                }
             }
 
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -304,6 +378,9 @@ fun EncounterCard(
                 }
                 
                 Row {
+                    IconButton(onClick = onShowTreasure) {
+                        Icon(Icons.Default.Inventory2, "Party Treasure", tint = MaterialTheme.colorScheme.primary)
+                    }
                     IconButton(onClick = onShowSettings) {
                         Icon(Icons.Default.Settings, "Settings", tint = MaterialTheme.colorScheme.primary)
                     }
@@ -323,7 +400,10 @@ fun CharacterCard(
     viewModel: PlayerAppViewModel, 
     onEdit: () -> Unit,
     onEditConditions: () -> Unit,
-    onEditInitiative: () -> Unit
+    onEditInitiative: () -> Unit,
+    onInventory: () -> Unit,
+    onCurrency: () -> Unit,
+    onRelease: () -> Unit
 ) {
     var expanded by remember { mutableStateOf(true) }
     val isCurrentTurn = viewModel.isCurrentTurn(character)
@@ -359,7 +439,9 @@ fun CharacterCard(
                     )
                 }
 
-                if (character.initiative == null) {
+                val initiativeAllowed = viewModel.gameState?.encounterState == EncounterStateDTO.rolling ||
+                    viewModel.gameState?.encounterState == EncounterStateDTO.active
+                if (character.initiative == null && initiativeAllowed) {
                     if (character.useAppInitiativeRoll) {
                         IconButton(
                             onClick = {
@@ -458,16 +540,268 @@ fun CharacterCard(
                     OutlinedButton(onClick = onEdit) {
                         Text("Edit")
                     }
-                    
-                    if (isCurrentTurn) {
-                        Button(onClick = { viewModel.completeTurn() }) {
-                            Text("Turn Complete")
-                        }
+                    OutlinedButton(onClick = onInventory) { Text("Inventory") }
+                    OutlinedButton(onClick = onCurrency) { Text("Currency") }
+                    if (character.claimedSessionId == viewModel.playerSession?.player?.id) {
+                        TextButton(onClick = onRelease) { Text("Release") }
                     }
+                    
                 }
             }
         }
     }
+}
+
+@Composable
+private fun JoinCampaignCard(viewModel: PlayerAppViewModel, onShowSettings: () -> Unit) {
+    var name by remember(viewModel.playerName) { mutableStateOf(viewModel.playerName) }
+    Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
+        Column(
+            modifier = Modifier.padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text("Join campaign", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            Text("Enter your player name to join this campaign and load your characters.", style = MaterialTheme.typography.bodyMedium)
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it },
+                label = { Text("Player name") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true
+            )
+            Text(viewModel.statusMessage, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { viewModel.playerName = name; viewModel.savePlayerName() }, enabled = name.isNotBlank()) {
+                    Text("Join")
+                }
+                OutlinedButton(onClick = onShowSettings) { Text("Server settings") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ClaimableCharacterList(viewModel: PlayerAppViewModel) {
+    val available = viewModel.gameState?.players.orEmpty()
+        .filter { it.isClaimable && it.claimedSessionId == null }
+        .filterNot { candidate -> viewModel.myCharacters.any { it.id == candidate.id } }
+    if (available.isEmpty()) return
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Available characters", style = MaterialTheme.typography.titleMedium)
+        available.forEach { character ->
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(character.name, fontWeight = FontWeight.SemiBold)
+                        Text("Available to claim", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Button(onClick = { viewModel.claimCharacter(character) }) { Text("Claim") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InventoryEditorDialog(
+    character: PlayerViewDTO,
+    onSave: (List<InventoryEntryDTO>) -> Unit,
+    onSendToTreasure: (InventoryEntryDTO, Int) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val items = remember(character.id) { mutableStateListOf(*character.inventory.orEmpty().toTypedArray()) }
+    var newName by remember { mutableStateOf("") }
+    var transferQuantity by remember { mutableStateOf("1") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("${character.name} inventory") },
+        text = {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (items.isEmpty()) Text("No inventory items.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                items.forEachIndexed { index, item ->
+                    Card {
+                        Column(Modifier.fillMaxWidth().padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(item.name, fontWeight = FontWeight.Medium)
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                IconButton(onClick = {
+                                    if (item.quantity <= 1) items.removeAt(index)
+                                    else items[index] = item.copy(quantity = item.quantity - 1)
+                                }) { Icon(Icons.Default.Remove, "Decrease quantity") }
+                                Text("${item.quantity}")
+                                IconButton(onClick = { items[index] = item.copy(quantity = item.quantity + 1) }) {
+                                    Icon(Icons.Default.Add, "Increase quantity")
+                                }
+                                Spacer(Modifier.weight(1f))
+                                if (!item.isContainer && item.id != null) {
+                                    TextButton(onClick = {
+                                        val quantity = transferQuantity.toIntOrNull()?.coerceIn(1, item.quantity) ?: 1
+                                        onSendToTreasure(item, quantity)
+                                        onDismiss()
+                                    }) { Text("Send") }
+                                }
+                            }
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = transferQuantity,
+                    onValueChange = { transferQuantity = it.filter(Char::isDigit) },
+                    label = { Text("Quantity to send") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(value = newName, onValueChange = { newName = it }, label = { Text("New item") }, modifier = Modifier.weight(1f), singleLine = true)
+                    IconButton(onClick = {
+                        val name = newName.trim()
+                        if (name.isNotEmpty()) {
+                            items.add(InventoryEntryDTO(id = UUID.randomUUID(), name = name))
+                            newName = ""
+                        }
+                    }) { Icon(Icons.Default.Add, "Add item") }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { onSave(items.toList()); onDismiss() }) { Text("Save") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}
+
+@Composable
+private fun CurrencyEditorDialog(
+    character: PlayerViewDTO,
+    units: List<CurrencyUnitDTO>,
+    onSave: (List<CurrencyAmountDTO>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val unitIds = (units.map { it.id } + character.currency.orEmpty().map { it.unitId }).distinct()
+    val amounts = remember(character.id, unitIds) {
+        mutableStateListOf(*unitIds.map { id ->
+            character.currency.orEmpty().firstOrNull { it.unitId == id } ?: CurrencyAmountDTO(id, 0)
+        }.toTypedArray())
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("${character.name} currency") },
+        text = {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (unitIds.isEmpty()) Text("This ruleset has no currency units.")
+                amounts.forEachIndexed { index, amount ->
+                    val unit = units.firstOrNull { it.id == amount.unitId }
+                    OutlinedTextField(
+                        value = amount.amount.toString(),
+                        onValueChange = { raw -> amounts[index] = amount.copy(amount = raw.toIntOrNull()?.coerceAtLeast(0) ?: 0) },
+                        label = { Text(unit?.label ?: amount.unitId) },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true
+                    )
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { onSave(amounts.toList()); onDismiss() }) { Text("Save") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}
+
+@Composable
+private fun PartyTreasureDialog(
+    items: List<InventoryEntryDTO>,
+    currency: List<CurrencyAmountDTO>,
+    currencyUnits: List<CurrencyUnitDTO>,
+    characters: List<PlayerViewDTO>,
+    canEdit: Boolean,
+    onClaim: (PlayerViewDTO, InventoryEntryDTO) -> Unit,
+    onSave: (List<InventoryEntryDTO>, List<CurrencyAmountDTO>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val draftItems = remember(items) { mutableStateListOf(*items.toTypedArray()) }
+    val currencyIds = (currencyUnits.map { it.id } + currency.map { it.unitId }).distinct()
+    val draftCurrency = remember(currency, currencyUnits) {
+        mutableStateListOf(*currencyIds.map { id ->
+            currency.firstOrNull { it.unitId == id } ?: CurrencyAmountDTO(id, 0)
+        }.toTypedArray())
+    }
+    var newItemName by remember { mutableStateOf("") }
+    var selectedCharacter by remember(characters) { mutableStateOf(characters.firstOrNull()) }
+    var expanded by remember { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Party treasure") },
+        text = {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (characters.isEmpty()) {
+                    Text("Create or claim a character before claiming treasure.")
+                } else {
+                    Box {
+                        OutlinedButton(onClick = { expanded = true }) { Text(selectedCharacter?.name ?: "Choose character") }
+                        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                            characters.forEach { character ->
+                                DropdownMenuItem(text = { Text(character.name) }, onClick = { selectedCharacter = character; expanded = false })
+                            }
+                        }
+                    }
+                }
+                if (draftItems.isEmpty()) Text("No items in party treasure.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                draftItems.forEachIndexed { index, item ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("${item.name} ×${item.quantity}", modifier = Modifier.weight(1f))
+                        if (canEdit) {
+                            IconButton(onClick = {
+                                if (item.quantity <= 1) draftItems.removeAt(index)
+                                else draftItems[index] = item.copy(quantity = item.quantity - 1)
+                            }) { Icon(Icons.Default.Remove, "Remove one") }
+                            IconButton(onClick = { draftItems[index] = item.copy(quantity = item.quantity + 1) }) {
+                                Icon(Icons.Default.Add, "Add one")
+                            }
+                        } else {
+                            TextButton(
+                                enabled = selectedCharacter != null && item.id != null,
+                                onClick = { selectedCharacter?.let { onClaim(it, item) } }
+                            ) { Text("Claim 1") }
+                        }
+                    }
+                }
+                if (canEdit) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(value = newItemName, onValueChange = { newItemName = it }, label = { Text("Add item") }, modifier = Modifier.weight(1f), singleLine = true)
+                        IconButton(onClick = {
+                            val name = newItemName.trim()
+                            if (name.isNotEmpty()) {
+                                draftItems.add(InventoryEntryDTO(id = UUID.randomUUID(), name = name))
+                                newItemName = ""
+                            }
+                        }) { Icon(Icons.Default.Add, "Add item") }
+                    }
+                    currencyIds.forEach { id ->
+                        val unit = currencyUnits.firstOrNull { it.id == id }
+                        val index = draftCurrency.indexOfFirst { it.unitId == id }
+                        if (index >= 0) {
+                            OutlinedTextField(
+                                value = draftCurrency[index].amount.toString(),
+                                onValueChange = { raw -> draftCurrency[index] = draftCurrency[index].copy(amount = raw.toIntOrNull()?.coerceAtLeast(0) ?: 0) },
+                                label = { Text("${unit?.label ?: id} ${unit?.symbol.orEmpty()}") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                singleLine = true
+                            )
+                        }
+                    }
+                } else {
+                    currency.forEach { amount ->
+                        val unit = currencyUnits.firstOrNull { it.id == amount.unitId }
+                        Text("${unit?.label ?: amount.unitId}: ${amount.amount}")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (canEdit) TextButton(onClick = { onSave(draftItems.toList(), draftCurrency.toList()); onDismiss() }) { Text("Save") }
+            else TextButton(onClick = onDismiss) { Text("Done") }
+        }
+    )
 }
 
 @Composable
@@ -540,7 +874,7 @@ fun InitiativeSection(viewModel: PlayerAppViewModel, onEditInitiative: (PlayerVi
 @Composable
 fun InitiativeRow(player: PlayerViewDTO, viewModel: PlayerAppViewModel, onEditInitiative: (PlayerViewDTO) -> Unit) {
     val isCurrentTurn = viewModel.isCurrentTurn(player)
-    val isOwner = player.ownerId == viewModel.ownerId
+    val isOwner = viewModel.myCharacters.any { it.id == player.id } || viewModel.playerSession?.player?.isReferee == true
     val backgroundColor = if (isCurrentTurn) Color.Yellow.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surfaceVariant
 
     Surface(
@@ -587,6 +921,10 @@ fun InitiativeRow(player: PlayerViewDTO, viewModel: PlayerAppViewModel, onEditIn
             
             Column(horizontalAlignment = Alignment.End) {
                 HealthBadge(player, viewModel)
+                if (viewModel.playerSession?.player?.isReferee == true &&
+                    viewModel.gameState?.encounterState == EncounterStateDTO.active && !isCurrentTurn) {
+                    TextButton(onClick = { viewModel.setCurrentTurn(player) }) { Text("Act now") }
+                }
                 if (player.conditions.isNotEmpty()) {
                     FlowRow(
                         modifier = Modifier.padding(top = 4.dp),
@@ -616,7 +954,7 @@ fun InitiativeRow(player: PlayerViewDTO, viewModel: PlayerAppViewModel, onEditIn
 
 @Composable
 fun HealthBadge(player: PlayerViewDTO, viewModel: PlayerAppViewModel) {
-    val isOwner = player.ownerId == viewModel.ownerId
+    val isOwner = viewModel.myCharacters.any { it.id == player.id } || viewModel.playerSession?.player?.isReferee == true
     val showStats = isOwner || player.revealStats
     
     val healthStats = player.stats.filter { it.key != "TempHP" }
@@ -784,9 +1122,14 @@ fun SettingsDialog(viewModel: PlayerAppViewModel, onDismiss: () -> Unit) {
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                viewModel.applySettings(url, name, onComplete = onDismiss)
-            }) { Text("Save") }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (viewModel.playerSession != null) {
+                    TextButton(onClick = { viewModel.signOut(); onDismiss() }) { Text("Sign out") }
+                }
+                TextButton(onClick = {
+                    viewModel.applySettings(url, name, onComplete = onDismiss)
+                }) { Text("Save") }
+            }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }
@@ -1332,7 +1675,7 @@ fun ConditionsBrowserDialog(
                             .pointerInput(maxIndex) {
                                 awaitEachGesture {
                                     val down = awaitFirstDown()
-                                    val scrollToIndex = { pos: androidx.compose.ui.geometry.Offset ->
+                                    val scrollToIndex: (androidx.compose.ui.geometry.Offset) -> Unit = { pos ->
                                         val p = (pos.y / size.height).coerceIn(0f, 1f)
                                         val total = listState.layoutInfo.totalItemsCount
                                         val target = (p * (total - 1)).toInt().coerceIn(0, (total - 1).coerceAtLeast(0))
