@@ -29,8 +29,13 @@ struct PlayerSessionResult: Equatable {
 
 enum EncounterStateDTO: String, Codable, Equatable {
     case new
+    case rolling
     case active
     case suspended
+
+    var allowsInitiativeRolls: Bool {
+        self == .rolling || self == .active
+    }
 }
 
 struct RuleSetLibraryDTO: Codable, Equatable {
@@ -321,16 +326,6 @@ struct CharacterInputDTO: Codable {
     }
 }
 
-struct PartyTreasureUpdateInputDTO: Codable {
-    let items: [InventoryEntryDTO]
-    let currency: [CurrencyAmountDTO]?
-
-    init(items: [InventoryEntryDTO], currency: [CurrencyAmountDTO]? = nil) {
-        self.items = items
-        self.currency = currency
-    }
-}
-
 struct PartyTreasureClaimInputDTO: Codable {
     let characterId: UUID
     let itemId: UUID
@@ -341,6 +336,59 @@ struct PartyTreasureClaimInputDTO: Codable {
         self.itemId = itemId
         self.quantity = quantity
     }
+}
+
+struct PartyTreasureDepositInputDTO: Codable {
+    let characterId: UUID
+    let itemId: UUID
+    let quantity: Int
+}
+
+struct CharacterInitiativeInputDTO: Codable {
+    let initiative: Double?
+}
+
+struct CharacterConditionsInputDTO: Codable {
+    let conditions: [String]
+}
+
+struct StatAdjustmentInputDTO: Codable {
+    let characterId: UUID
+    let statId: String
+    let adjustment: Int
+}
+
+struct InventoryListOperationDTO: Codable, Equatable {
+    let action: String
+    let itemId: UUID?
+    let entry: InventoryEntryDTO?
+
+    static func diff(from previous: [InventoryEntryDTO], to next: [InventoryEntryDTO]) -> [Self] {
+        let previousByID = Dictionary(previous.compactMap { entry in
+            entry.id.map { ($0, entry) }
+        }, uniquingKeysWith: { first, _ in first })
+        let nextByID = Dictionary(next.compactMap { entry in
+            entry.id.map { ($0, entry) }
+        }, uniquingKeysWith: { first, _ in first })
+
+        var operations = previousByID.keys
+            .filter { nextByID[$0] == nil }
+            .sorted { $0.uuidString < $1.uuidString }
+            .map { Self(action: "remove", itemId: $0, entry: nil) }
+        operations += nextByID.keys
+            .filter { previousByID[$0] != nextByID[$0] }
+            .sorted { $0.uuidString < $1.uuidString }
+            .compactMap { id in
+                guard let entry = nextByID[id] else { return nil }
+                return Self(action: "upsert", itemId: id, entry: entry)
+            }
+        return operations
+    }
+}
+
+struct InventoryListUpdateInputDTO: Codable {
+    let operations: [InventoryListOperationDTO]
+    let currency: [CurrencyAmountDTO]?
 }
 
 struct CharacterRenameInputDTO: Codable {

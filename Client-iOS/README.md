@@ -8,11 +8,13 @@ Native iOS player client for the existing `PlayerTracker` Vapor server.
 - connect to an existing PlayerTracker server by URL
 - persist server URL, player name, and player session locally
 - load campaign, ruleset, encounter state, initiative order, and the current player's characters
+- support the initiative roll phase before the first round
 - show campaign metadata including icon, round, current turn, and next turn
 - create, edit, and delete player-owned characters
 - support optional initiative, app-rolled initiative, initiative bonus, decimal initiative values, and auto-skip turn behavior
 - edit conditions, including opening linked rule text when available
 - adjust character stats and complete turn when it is the player's turn
+- use focused stat, condition, initiative, and inventory updates to avoid replacing unrelated character changes from another device
 - scan the server QR code with the camera and generate a shareable server QR code from Settings
 
 ## Open in Xcode

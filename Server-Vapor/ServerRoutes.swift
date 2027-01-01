@@ -1918,6 +1918,29 @@ func routes(
         return updated.campaign
     }
 
+    app.post("campaign", "party-treasure", "deposit") { req async throws -> CampaignState in
+        let (campaign, session) = try await requireActiveCampaignParticipantSession(req, campaignStore: campaignStore)
+        let input = try req.content.decode(PartyTreasureDepositInput.self)
+        let isReferee = try await isRefereeSession(session, in: campaign.id, on: req.db)
+        let updated = try await campaignStore.depositInventoryItem(
+            itemID: input.itemId,
+            characterID: input.characterId,
+            quantity: input.quantity,
+            depositorSessionID: session.id,
+            isReferee: isReferee,
+            campaignName: campaign.name,
+            expectedCampaignID: campaign.id,
+            userStore: userStore
+        )
+        await publishCampaignUpdate(
+            campaign: updated.campaign,
+            userStore: userStore,
+            eventHub: eventHub,
+            event: "campaign-updated"
+        )
+        return updated.campaign
+    }
+
     app.get("campaign", "userdata") { req async throws -> CampaignUserDataResponse in
         let (campaign, _) = try await requireRefereeSession(req, campaignStore: campaignStore)
         let stored = await campaignStore.userdataLibraries()

@@ -183,6 +183,7 @@ private struct AccessoryTextField<FieldID: Hashable>: UIViewRepresentable {
         let textField = UITextField(frame: .zero)
         textField.delegate = context.coordinator
         textField.borderStyle = .none
+        textField.inputAccessoryView = context.coordinator.makeAccessoryToolbar()
         textField.addTarget(context.coordinator, action: #selector(Coordinator.textDidChange(_:)), for: .editingChanged)
         return textField
     }
@@ -198,18 +199,16 @@ private struct AccessoryTextField<FieldID: Hashable>: UIViewRepresentable {
         uiView.autocorrectionType = autocorrection
         uiView.textAlignment = textAlignment
         uiView.returnKeyType = nextField == nil ? .done : .next
-        uiView.inputAccessoryView = context.coordinator.makeAccessoryToolbar()
-        if focusedField == fieldID {
-            if !uiView.isFirstResponder {
-                uiView.becomeFirstResponder()
-            }
-        } else if uiView.isFirstResponder {
-            uiView.resignFirstResponder()
-        }
+        context.coordinator.updateAccessoryToolbar()
+        context.coordinator.scheduleFirstResponderSync(for: uiView)
     }
 
     final class Coordinator: NSObject, UITextFieldDelegate {
         var parent: AccessoryTextField
+        private var accessoryToolbar: UIToolbar?
+        private var previousItem: UIBarButtonItem?
+        private var nextItem: UIBarButtonItem?
+        private var focusSyncScheduled = false
 
         init(parent: AccessoryTextField) {
             self.parent = parent
@@ -236,7 +235,9 @@ private struct AccessoryTextField<FieldID: Hashable>: UIViewRepresentable {
         }
 
         func textFieldDidBeginEditing(_ textField: UITextField) {
-            parent.focusedField = parent.fieldID
+            if parent.focusedField != parent.fieldID {
+                parent.focusedField = parent.fieldID
+            }
         }
 
         func textFieldShouldReturn(_ textField: UITextField) -> Bool {
@@ -245,23 +246,49 @@ private struct AccessoryTextField<FieldID: Hashable>: UIViewRepresentable {
         }
 
         func makeAccessoryToolbar() -> UIToolbar {
+            if let accessoryToolbar {
+                return accessoryToolbar
+            }
+
             let toolbar = UIToolbar()
-            toolbar.sizeToFit()
             let previousImage = UIImage(systemName: "chevron.up")
             let nextImage = UIImage(systemName: "chevron.down")
             let doneImage = UIImage(systemName: "checkmark")
 
             let previousItem = UIBarButtonItem(image: previousImage, style: .plain, target: self, action: #selector(movePrevious))
-            previousItem.isEnabled = parent.previousField != nil
-
             let nextItem = UIBarButtonItem(image: nextImage, style: .plain, target: self, action: #selector(moveNext))
-            nextItem.isEnabled = parent.nextField != nil
-
             let flexibleSpace = UIBarButtonItem(systemItem: .flexibleSpace)
             let doneItem = UIBarButtonItem(image: doneImage, style: .done, target: self, action: #selector(finishEditing))
 
             toolbar.items = [previousItem, nextItem, flexibleSpace, doneItem]
+            toolbar.sizeToFit()
+            self.accessoryToolbar = toolbar
+            self.previousItem = previousItem
+            self.nextItem = nextItem
+            updateAccessoryToolbar()
             return toolbar
+        }
+
+        func updateAccessoryToolbar() {
+            previousItem?.isEnabled = parent.previousField != nil
+            nextItem?.isEnabled = parent.nextField != nil
+        }
+
+        func scheduleFirstResponderSync(for textField: UITextField) {
+            guard !focusSyncScheduled else { return }
+            focusSyncScheduled = true
+            DispatchQueue.main.async { [weak self, weak textField] in
+                guard let self else { return }
+                self.focusSyncScheduled = false
+                guard let textField else { return }
+
+                let shouldFocus = self.parent.focusedField == self.parent.fieldID
+                if shouldFocus, !textField.isFirstResponder {
+                    textField.becomeFirstResponder()
+                } else if !shouldFocus, textField.isFirstResponder {
+                    textField.resignFirstResponder()
+                }
+            }
         }
     }
 }

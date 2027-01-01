@@ -115,19 +115,70 @@ struct APIClient {
         )
     }
 
-    func updatePartyTreasure(items: [InventoryEntryDTO], currency: [CurrencyAmountDTO]? = nil) async throws -> CampaignStateDTO {
-        try await send(
-            "campaign/party-treasure",
-            method: "PUT",
-            body: PartyTreasureUpdateInputDTO(items: items, currency: currency)
-        )
-    }
-
     func claimPartyTreasureItem(characterId: UUID, itemId: UUID, quantity: Int? = nil) async throws -> CampaignStateDTO {
         try await send(
             "campaign/party-treasure/claim",
             method: "POST",
             body: PartyTreasureClaimInputDTO(characterId: characterId, itemId: itemId, quantity: quantity)
+        )
+    }
+
+    func depositInventoryItem(
+        characterID: UUID,
+        itemID: UUID,
+        quantity: Int
+    ) async throws -> CampaignStateDTO {
+        try await send(
+            "campaign/party-treasure/deposit",
+            method: "POST",
+            body: PartyTreasureDepositInputDTO(characterId: characterID, itemId: itemID, quantity: quantity)
+        )
+    }
+
+    func adjustStat(characterId: UUID, statId: String, adjustment: Int) async throws {
+        let _: EmptyResponse = try await send(
+            "characters/stat-adjustment",
+            method: "PATCH",
+            body: StatAdjustmentInputDTO(characterId: characterId, statId: statId, adjustment: adjustment)
+        )
+    }
+
+    func updateInitiative(characterId: UUID, initiative: Double?) async throws -> PlayerViewDTO {
+        try await send(
+            "characters/\(characterId.uuidString.lowercased())/initiative",
+            method: "PATCH",
+            body: CharacterInitiativeInputDTO(initiative: initiative)
+        )
+    }
+
+    func updateConditions(characterId: UUID, conditions: [String]) async throws -> PlayerViewDTO {
+        try await send(
+            "characters/\(characterId.uuidString.lowercased())/conditions",
+            method: "PATCH",
+            body: CharacterConditionsInputDTO(conditions: conditions)
+        )
+    }
+
+    func updateCharacterInventory(
+        _ operations: [InventoryListOperationDTO],
+        characterID: UUID,
+        campaignID: UUID
+    ) async throws -> PlayerViewDTO {
+        try await send(
+            "campaigns/\(campaignID.uuidString.lowercased())/me/characters/\(characterID.uuidString.lowercased())/inventory",
+            method: "PATCH",
+            body: InventoryListUpdateInputDTO(operations: operations, currency: nil)
+        )
+    }
+
+    func patchPartyTreasure(
+        _ operations: [InventoryListOperationDTO],
+        currency: [CurrencyAmountDTO]? = nil
+    ) async throws -> CampaignStateDTO {
+        try await send(
+            "campaign/party-treasure",
+            method: "PATCH",
+            body: InventoryListUpdateInputDTO(operations: operations, currency: currency)
         )
     }
 

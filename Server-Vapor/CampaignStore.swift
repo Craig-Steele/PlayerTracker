@@ -468,72 +468,173 @@ actor CampaignStore {
                   currentName == campaignName else {
                 throw Abort(.conflict, reason: "Campaign is not active.")
             }
-            guard let currentCharacter = await userStore.characterState(for: characterID),
-                  currentCharacter.campaignName == campaignName else {
-                throw Abort(.notFound, reason: "Character not found.")
-            }
-            guard currentCharacter.ownerId == claimantSessionID || currentCharacter.claimedSessionId == claimantSessionID else {
-                throw Abort(.forbidden, reason: "Claim access required.")
-            }
-            guard let itemIndex = currentPartyTreasure.firstIndex(where: { $0.id == itemID }) else {
-                throw Abort(.notFound, reason: "Party treasure item not found.")
-            }
-            guard quantity > 0 else {
-                throw Abort(.badRequest, reason: "Requested quantity must be greater than zero.")
-            }
-            let claimedItem = currentPartyTreasure[itemIndex]
-            guard quantity <= claimedItem.quantity else {
-                throw Abort(.conflict, reason: "Requested quantity exceeds available party treasure.")
-            }
+            let campaignID = currentCampaignID
+            let treasureSnapshot = currentPartyTreasure
+            let (updatedView, updatedTreasure) = try await userStore.performDatabaseActionAndMutateCharacterState(
+                id: characterID,
+                campaignName: campaignName,
+                transform: { currentCharacter in
+                    guard currentCharacter.ownerId == claimantSessionID
+                            || currentCharacter.claimedSessionId == claimantSessionID else {
+                        throw Abort(.forbidden, reason: "Claim access required.")
+                    }
+                    guard let itemIndex = treasureSnapshot.firstIndex(where: { $0.id == itemID }) else {
+                        throw Abort(.notFound, reason: "Party treasure item not found.")
+                    }
+                    guard quantity > 0 else {
+                        throw Abort(.badRequest, reason: "Requested quantity must be greater than zero.")
+                    }
+                    let claimedItem = treasureSnapshot[itemIndex]
+                    guard quantity <= claimedItem.quantity else {
+                        throw Abort(.conflict, reason: "Requested quantity exceeds available party treasure.")
+                    }
 
-            var updatedTreasure = currentPartyTreasure
-            let remainingQuantity = claimedItem.quantity - quantity
-            if remainingQuantity == 0 {
-                updatedTreasure.remove(at: itemIndex)
-            } else {
-                updatedTreasure[itemIndex] = InventoryEntry(
-                    id: claimedItem.id,
-                    name: claimedItem.name,
-                    quantity: remainingQuantity,
-                    value: claimedItem.value,
-                    weight: claimedItem.weight,
-                    url: claimedItem.url,
-                    category: claimedItem.category,
-                    containerId: claimedItem.containerId,
-                    isContainer: claimedItem.isContainer
-                )
-            }
-
-            let claimedInventoryItem = InventoryEntry(
-                id: UUID(),
-                name: claimedItem.name,
-                quantity: quantity,
-                value: claimedItem.value,
-                weight: claimedItem.weight,
-                url: claimedItem.url,
-                category: claimedItem.category,
-                containerId: nil,
-                isContainer: false
-            )
-            var updatedCharacter = currentCharacter
-            updatedCharacter.inventory = stackTreasureEntry(into: currentCharacter.inventory, entry: claimedInventoryItem)
-            let treasureToPersist = updatedTreasure
-            let characterToPersist = updatedCharacter
-
-            let updatedView = try await userStore.performDatabaseActionAndReplaceCharacterState(characterToPersist) {
-                try await database.transaction { transaction in
-                    try await DatabasePersistence.updateCampaignPartyTreasure(
-                        campaignID: currentCampaignID,
-                        items: treasureToPersist,
-                        on: transaction
+                    var updatedTreasure = treasureSnapshot
+                    let remainingQuantity = claimedItem.quantity - quantity
+                    if remainingQuantity == 0 {
+                        updatedTreasure.remove(at: itemIndex)
+                    } else {
+                        updatedTreasure[itemIndex] = InventoryEntry(
+                            id: claimedItem.id,
+                            name: claimedItem.name,
+                            quantity: remainingQuantity,
+                            value: claimedItem.value,
+                            weight: claimedItem.weight,
+                            url: claimedItem.url,
+                            category: claimedItem.category,
+                            containerId: claimedItem.containerId,
+                            isContainer: claimedItem.isContainer
+                        )
+                    }
+                    let claimedInventoryItem = InventoryEntry(
+                        id: UUID(),
+                        name: claimedItem.name,
+                        quantity: quantity,
+                        value: claimedItem.value,
+                        weight: claimedItem.weight,
+                        url: claimedItem.url,
+                        category: claimedItem.category,
+                        containerId: nil,
+                        isContainer: false
                     )
-                    try await DatabasePersistence.persistCharacter(
-                        characterToPersist,
-                        campaignID: currentCampaignID,
-                        on: transaction
+                    var updatedCharacter = currentCharacter
+                    updatedCharacter.inventory = Self.stackTreasureEntry(
+                        into: currentCharacter.inventory,
+                        entry: claimedInventoryItem
                     )
+                    return (character: updatedCharacter, relatedItems: updatedTreasure)
+                },
+                action: { characterToPersist, treasureToPersist in
+                    try await database.transaction { transaction in
+                        try await DatabasePersistence.updateCampaignPartyTreasure(
+                            campaignID: campaignID,
+                            items: treasureToPersist,
+                            on: transaction
+                        )
+                        try await DatabasePersistence.persistCharacter(
+                            characterToPersist,
+                            campaignID: campaignID,
+                            on: transaction
+                        )
+                    }
                 }
+            )
+
+            currentPartyTreasure = updatedTreasure
+            return (state()!, updatedView)
+        }
+    }
+
+    func depositInventoryItem(
+        itemID: UUID,
+        characterID: UUID,
+        quantity: Int,
+        depositorSessionID: UUID,
+        isReferee: Bool,
+        campaignName: String,
+        expectedCampaignID: UUID,
+        userStore: UserStore
+    ) async throws -> (campaign: CampaignState, character: PlayerView) {
+        try await withPartyTreasureMutation {
+            guard let database, let currentCampaignID,
+                  currentCampaignID == expectedCampaignID,
+                  currentName == campaignName else {
+                throw Abort(.conflict, reason: "Campaign is not active.")
             }
+            let campaignID = currentCampaignID
+            let treasureSnapshot = currentPartyTreasure
+            let (updatedView, updatedTreasure) = try await userStore.performDatabaseActionAndMutateCharacterState(
+                id: characterID,
+                campaignName: campaignName,
+                transform: { currentCharacter in
+                    guard isReferee
+                            || currentCharacter.ownerId == depositorSessionID
+                            || currentCharacter.claimedSessionId == depositorSessionID else {
+                        throw Abort(.forbidden, reason: "Transfer access required.")
+                    }
+                    guard quantity > 0 else {
+                        throw Abort(.badRequest, reason: "Requested quantity must be greater than zero.")
+                    }
+                    guard let itemIndex = currentCharacter.inventory.firstIndex(where: { $0.id == itemID }) else {
+                        throw Abort(.notFound, reason: "Inventory item not found.")
+                    }
+
+                    let sourceItem = currentCharacter.inventory[itemIndex]
+                    guard !sourceItem.isContainer else {
+                        throw Abort(.badRequest, reason: "Containers cannot be sent to party treasure.")
+                    }
+                    guard quantity <= sourceItem.quantity else {
+                        throw Abort(.conflict, reason: "Requested quantity exceeds available inventory.")
+                    }
+
+                    var updatedInventory = currentCharacter.inventory
+                    if quantity == sourceItem.quantity {
+                        updatedInventory.remove(at: itemIndex)
+                    } else {
+                        updatedInventory[itemIndex] = InventoryEntry(
+                            id: sourceItem.id,
+                            name: sourceItem.name,
+                            quantity: sourceItem.quantity - quantity,
+                            value: sourceItem.value,
+                            weight: sourceItem.weight,
+                            url: sourceItem.url,
+                            category: sourceItem.category,
+                            containerId: sourceItem.containerId,
+                            isContainer: sourceItem.isContainer
+                        )
+                    }
+
+                    let depositedItem = InventoryEntry(
+                        id: quantity == sourceItem.quantity ? sourceItem.id : UUID(),
+                        name: sourceItem.name,
+                        quantity: quantity,
+                        value: sourceItem.value,
+                        weight: sourceItem.weight,
+                        url: sourceItem.url,
+                        category: sourceItem.category,
+                        containerId: nil,
+                        isContainer: false
+                    )
+                    let updatedTreasure = Self.stackTreasureEntry(into: treasureSnapshot, entry: depositedItem)
+                    var updatedCharacter = currentCharacter
+                    updatedCharacter.inventory = updatedInventory
+                    return (character: updatedCharacter, relatedItems: updatedTreasure)
+                },
+                action: { characterToPersist, treasureToPersist in
+                    try await database.transaction { transaction in
+                        try await DatabasePersistence.updateCampaignPartyTreasure(
+                            campaignID: campaignID,
+                            items: treasureToPersist,
+                            on: transaction
+                        )
+                        try await DatabasePersistence.persistCharacter(
+                            characterToPersist,
+                            campaignID: campaignID,
+                            on: transaction
+                        )
+                    }
+                }
+            )
 
             currentPartyTreasure = updatedTreasure
             return (state()!, updatedView)
@@ -599,16 +700,16 @@ actor CampaignStore {
         return items
     }
 
-    private func stackTreasureEntry(into inventory: [InventoryEntry], entry: InventoryEntry) -> [InventoryEntry] {
+    private static func stackTreasureEntry(into inventory: [InventoryEntry], entry: InventoryEntry) -> [InventoryEntry] {
         let name = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let url = normalizedTreasureText(entry.url)
-        let category = normalizedTreasureText(entry.category)
+        let url = Self.normalizedTreasureText(entry.url)
+        let category = Self.normalizedTreasureText(entry.category)
         var nextInventory = inventory
         if let index = nextInventory.firstIndex(where: { existing in
             !existing.isContainer && existing.containerId == nil &&
                 existing.name.trimmingCharacters(in: .whitespacesAndNewlines) == name &&
-                normalizedTreasureText(existing.category) == category &&
-                normalizedTreasureText(existing.url) == url &&
+                Self.normalizedTreasureText(existing.category) == category &&
+                Self.normalizedTreasureText(existing.url) == url &&
                 existing.value == entry.value && existing.weight == entry.weight
         }) {
             let existing = nextInventory[index]
@@ -639,7 +740,7 @@ actor CampaignStore {
         return nextInventory
     }
 
-    private func normalizedTreasureText(_ value: String?) -> String? {
+    private static func normalizedTreasureText(_ value: String?) -> String? {
         guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
             return nil
         }

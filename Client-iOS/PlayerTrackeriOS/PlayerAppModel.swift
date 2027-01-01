@@ -351,17 +351,13 @@ final class PlayerAppModel {
                 campaignName: campaign.name,
                 ownerName: trimmedOwnerName,
                 name: trimmedName,
-                initiative: draft.id.flatMap { existingCharacter(with: $0)?.initiative },
                 stats: draft.buildStatsPayload(allowNegativeHealth: ruleSet?.allowNegativeHealth ?? false),
-                currency: draft.id.flatMap { existingCharacter(with: $0)?.currency },
-                inventory: draft.id.flatMap { existingCharacter(with: $0)?.inventory },
                 revealStats: draft.revealStats,
                 autoSkipTurn: draft.autoSkipTurn,
                 useAppInitiativeRoll: draft.useAppInitiativeRoll,
                 initiativeBonus: initiativeBonus,
                 isHidden: false,
-                revealOnTurn: false,
-                conditions: Array(draft.selectedConditions).sorted()
+                revealOnTurn: false
             )
             _ = try await client.upsertCharacter(payload, campaignID: campaign.id)
             statusMessage = draft.id == nil ? "Character added." : "Character saved."
@@ -466,8 +462,8 @@ final class PlayerAppModel {
     }
 
     func rollInitiativeForMyCharacters() async {
-        guard gameState?.encounterState == .active else {
-            statusMessage = "Start the encounter first."
+        guard gameState?.encounterState.allowsInitiativeRolls == true else {
+            statusMessage = "Initiative is not being rolled right now."
             return
         }
 
@@ -502,53 +498,49 @@ final class PlayerAppModel {
     }
 
     func adjustStat(for character: PlayerViewDTO, statKey: String, delta: Int) async {
+        guard campaign != nil, currentPlayerID != nil else {
+            statusMessage = "Connect to a server first."
+            return
+        }
+        do {
+            let client = try APIClient(baseURLString: serverURLString, playerSessionToken: playerSessionToken)
+            try await client.adjustStat(characterId: character.id, statId: statKey, adjustment: delta)
+            statusMessage = "Updated \(statKey)."
+            await refreshAll(showStatus: false)
+        } catch {
+            if await handleRemovedPlayerSessionError(error) { return }
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    func saveConditions(for draft: CharacterDraft) async {
+        guard let id = draft.id else {
+            statusMessage = "Save the character before editing conditions."
+            return
+        }
+        do {
+            let client = try APIClient(baseURLString: serverURLString, playerSessionToken: playerSessionToken)
+            _ = try await client.updateConditions(characterId: id, conditions: Array(draft.selectedConditions).sorted())
+            statusMessage = "Conditions saved."
+            await refreshAll(showStatus: false)
+        } catch {
+            if await handleRemovedPlayerSessionError(error) { return }
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    func setInitiative(for character: PlayerViewDTO, initiative: Double?) async {
         guard campaign != nil else {
             statusMessage = "Connect to a server first."
             return
         }
-
-        var draft = CharacterDraft(player: character, ruleSet: ruleSet)
-        draft.adjustStat(
-            named: statKey,
-            delta: delta,
-            allowNegativeHealth: ruleSet?.allowNegativeHealth ?? false
-        )
-        await saveCharacter(draft)
-    }
-
-    func saveConditions(for draft: CharacterDraft) async {
-        await saveCharacter(draft)
-    }
-
-    func setInitiative(for character: PlayerViewDTO, initiative: Double?) async {
-        guard let campaign else {
-            statusMessage = "Connect to a server first."
-            return
-        }
-        guard let currentPlayerID else {
+        guard currentPlayerID != nil else {
             statusMessage = "Join the campaign before editing initiative."
             return
         }
         do {
             let client = try APIClient(baseURLString: serverURLString, playerSessionToken: playerSessionToken)
-            let payload = CharacterInputDTO(
-                id: character.id,
-                campaignName: campaign.name,
-                ownerName: currentPlayerDisplayName,
-                name: character.name,
-                initiative: initiative,
-                stats: character.stats,
-                currency: character.currency,
-                inventory: character.inventory,
-                revealStats: character.revealStats,
-                autoSkipTurn: character.autoSkipTurn,
-                useAppInitiativeRoll: character.useAppInitiativeRoll,
-                initiativeBonus: character.initiativeBonus,
-                isHidden: character.isHidden,
-                revealOnTurn: character.revealOnTurn,
-                conditions: character.conditions
-            )
-            _ = try await client.upsertCharacter(payload, campaignID: campaign.id)
+            _ = try await client.updateInitiative(characterId: character.id, initiative: initiative)
             statusMessage = initiative == nil ? "Initiative cleared." : "Initiative set."
             await refreshAll(showStatus: false)
         } catch {
@@ -557,22 +549,37 @@ final class PlayerAppModel {
     }
 
     func saveCharacterInventory(_ inventory: [InventoryEntryDTO], for character: PlayerViewDTO) async {
-        await saveCharacterDetails(character, inventory: inventory, currency: character.currency)
+        guard let campaign else {
+            statusMessage = "Connect to a server first."
+            return
+        }
+        let operations = InventoryListOperationDTO.diff(from: character.inventory ?? [], to: inventory)
+        guard !operations.isEmpty else { return }
+        do {
+            let client = try APIClient(baseURLString: serverURLString, playerSessionToken: playerSessionToken)
+            _ = try await client.updateCharacterInventory(operations, characterID: character.id, campaignID: campaign.id)
+            statusMessage = "Inventory saved."
+            await refreshAll(showStatus: false)
+        } catch {
+            if await handleRemovedPlayerSessionError(error) { return }
+            statusMessage = error.localizedDescription
+        }
     }
 
     func saveCharacterCurrency(_ currency: [CurrencyAmountDTO], for character: PlayerViewDTO) async {
-        await saveCharacterDetails(character, inventory: character.inventory, currency: currency)
+        await saveCharacterCurrencyDetails(character, currency: currency)
     }
 
     func savePartyTreasure(items: [InventoryEntryDTO], currency: [CurrencyAmountDTO]? = nil) async {
-        guard campaign != nil else {
+        guard let campaign else {
             statusMessage = "Connect to a server first."
             return
         }
         do {
             let client = try APIClient(baseURLString: serverURLString, playerSessionToken: playerSessionToken)
-            let updated = try await client.updatePartyTreasure(items: items, currency: currency)
-            campaign = updated
+            let operations = InventoryListOperationDTO.diff(from: campaign.partyTreasure ?? [], to: items)
+            let updated = try await client.patchPartyTreasure(operations, currency: currency)
+            self.campaign = updated
             statusMessage = "Party treasure saved."
             await refreshAll(showStatus: false)
         } catch {
@@ -612,7 +619,7 @@ final class PlayerAppModel {
     }
 
     func sendInventoryItemToPartyTreasure(_ item: InventoryEntryDTO, quantity: Int, from character: PlayerViewDTO) async {
-        guard let campaign else {
+        guard campaign != nil else {
             statusMessage = "Connect to a server first."
             return
         }
@@ -625,72 +632,24 @@ final class PlayerAppModel {
             statusMessage = "Select a quantity between 1 and \(max(1, item.quantity))."
             return
         }
-        let originalInventory = character.inventory ?? []
-        let originalPartyTreasure = campaign.partyTreasure ?? []
-        guard let transfer = InventoryTransferOperations.transferEntry(
-            sourceItems: originalInventory,
-            destinationItems: originalPartyTreasure,
-            entryID: item.id ?? UUID(),
-            quantity: requestedQuantity
-        ) else {
-            statusMessage = "Unable to move that item."
+        guard let itemID = item.id else {
+            statusMessage = "That inventory item is missing its ID. Refresh and try again."
             return
         }
-        let updatedInventory = transfer.sourceItems
-        let updatedPartyTreasure = transfer.destinationItems
 
         do {
             let client = try APIClient(baseURLString: serverURLString, playerSessionToken: playerSessionToken)
-            let characterPayload = CharacterInputDTO(
-                id: character.id,
-                campaignName: campaign.name,
-                ownerName: currentPlayerDisplayName,
-                name: character.name,
-                initiative: character.initiative,
-                stats: character.stats,
-                currency: character.currency,
-                inventory: updatedInventory,
-                revealStats: character.revealStats,
-                autoSkipTurn: character.autoSkipTurn,
-                useAppInitiativeRoll: character.useAppInitiativeRoll,
-                initiativeBonus: character.initiativeBonus,
-                isHidden: character.isHidden,
-                revealOnTurn: character.revealOnTurn,
-                conditions: character.conditions
+            self.campaign = try await client.depositInventoryItem(
+                characterID: character.id,
+                itemID: itemID,
+                quantity: requestedQuantity
             )
-            _ = try await client.upsertCharacter(characterPayload, campaignID: campaign.id)
-            _ = try await client.updatePartyTreasure(items: updatedPartyTreasure, currency: campaign.currency)
             await refreshAll(showStatus: false)
             let itemName = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
             statusMessage = "Sent \(requestedQuantity) \(itemName.isEmpty ? "item" : itemName) to party treasure."
         } catch {
             if await handleRemovedPlayerSessionError(error) {
                 return
-            }
-            do {
-                let client = try APIClient(baseURLString: serverURLString, playerSessionToken: playerSessionToken)
-                let rollbackPayload = CharacterInputDTO(
-                    id: character.id,
-                    campaignName: campaign.name,
-                    ownerName: currentPlayerDisplayName,
-                    name: character.name,
-                    initiative: character.initiative,
-                    stats: character.stats,
-                    currency: character.currency,
-                    inventory: originalInventory,
-                    revealStats: character.revealStats,
-                    autoSkipTurn: character.autoSkipTurn,
-                    useAppInitiativeRoll: character.useAppInitiativeRoll,
-                    initiativeBonus: character.initiativeBonus,
-                    isHidden: character.isHidden,
-                    revealOnTurn: character.revealOnTurn,
-                    conditions: character.conditions
-                )
-                _ = try await client.upsertCharacter(rollbackPayload, campaignID: campaign.id)
-                _ = try await client.updatePartyTreasure(items: originalPartyTreasure, currency: campaign.currency)
-                await refreshAll(showStatus: false)
-            } catch {
-                // If rollback fails, surface the original transfer failure below.
             }
             statusMessage = error.localizedDescription
         }
@@ -713,14 +672,9 @@ final class PlayerAppModel {
         gameState?.currentTurnId == character.id
     }
 
-    private func existingCharacter(with id: UUID) -> PlayerViewDTO? {
-        myCharacters.first(where: { $0.id == id })
-    }
-
-    private func saveCharacterDetails(
+    private func saveCharacterCurrencyDetails(
         _ character: PlayerViewDTO,
-        inventory: [InventoryEntryDTO]?,
-        currency: [CurrencyAmountDTO]?
+        currency: [CurrencyAmountDTO]
     ) async {
         guard let campaign else {
             statusMessage = "Connect to a server first."
@@ -737,17 +691,7 @@ final class PlayerAppModel {
                 campaignName: campaign.name,
                 ownerName: currentPlayerDisplayName,
                 name: character.name,
-                initiative: character.initiative,
-                stats: character.stats,
-                currency: currency,
-                inventory: inventory,
-                revealStats: character.revealStats,
-                autoSkipTurn: character.autoSkipTurn,
-                useAppInitiativeRoll: character.useAppInitiativeRoll,
-                initiativeBonus: character.initiativeBonus,
-                isHidden: character.isHidden,
-                revealOnTurn: character.revealOnTurn,
-                conditions: character.conditions
+                currency: currency
             )
             _ = try await client.upsertCharacter(payload, campaignID: campaign.id)
             statusMessage = "Character saved."

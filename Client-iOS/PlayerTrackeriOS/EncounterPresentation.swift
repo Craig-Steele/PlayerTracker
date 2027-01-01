@@ -34,13 +34,15 @@ struct EncounterPresentationState {
     }
 
     func roundIndicatorText(round: Int?) -> String {
-        "Round: \(round ?? 1)"
+        effectiveEncounterState == .rolling ? "Initiative: Roll now" : "Round: \(round ?? 1)"
     }
 
     func roundIndicatorTone() -> RoundIndicatorTone {
         switch effectiveEncounterState {
         case .new:
             return .new
+        case .rolling:
+            return .active
         case .active:
             return .active
         case .suspended:
@@ -49,7 +51,7 @@ struct EncounterPresentationState {
     }
 
     func needsInitiativeRoll(_ initiative: Double?) -> Bool {
-        effectiveEncounterState == .active && initiative == nil
+        effectiveEncounterState.allowsInitiativeRolls && initiative == nil
     }
 
     func shouldShowTurnCompleteButton(isMyTurn: Bool, isCompletingTurn: Bool) -> Bool {
@@ -89,6 +91,8 @@ struct EncounterPresentationState {
         switch effectiveEncounterState {
         case .new:
             return "New Encounter"
+        case .rolling:
+            return "Roll initiative"
         case .suspended:
             return "Encounter Suspended"
         case .active:

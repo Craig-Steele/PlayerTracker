@@ -4490,50 +4490,25 @@ window.addEventListener('DOMContentLoaded', () => {
       }
       quantity = selectedQuantity;
     }
-    const originalInventory = currentInventory.map((item) => inventoryTransferHelpers.normalizeTransferEntry(item));
-    const originalPartyTreasure = currentPartyTreasure.map((item) => partyTreasureHelpers.normalizeInventoryEntry(item));
-    const transfer = inventoryTransferHelpers.transferEntry({
-      sourceItems: currentInventory,
-      destinationItems: currentPartyTreasure,
-      entryId: rowData.id,
-      quantity,
-      mapTransferredEntry: (item) => ({
-        ...item,
-        containerId: null,
-        isContainer: false
-      }),
-      removeFromSource: true
-    });
-    if (!transfer.transferredEntry) {
-      return;
-    }
     try {
-      const updatedCampaign = await savePartyTreasureItems(transfer.destinationItems);
-      if (!updatedCampaign) {
-        return;
-      }
-      const savedPlayer = await saveRefereeInventoryItems(player, transfer.sourceItems);
-      if (!savedPlayer) {
-        currentPartyTreasure = originalPartyTreasure;
-        await savePartyTreasureItems(originalPartyTreasure);
-        await loadState();
-        return;
-      }
+      const response = await fetch('/campaign/party-treasure/deposit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ characterId: player.id, itemId: rowData.id, quantity })
+      });
+      if (!response.ok) throw new Error(await responseErrorMessage(response));
+      const updatedCampaign = await response.json();
       currentPartyTreasure = Array.isArray(updatedCampaign?.partyTreasure)
         ? updatedCampaign.partyTreasure
-        : transfer.destinationItems;
-      currentInventory = Array.isArray(savedPlayer.inventory) ? savedPlayer.inventory : transfer.sourceItems;
+        : currentPartyTreasure;
+      await loadState();
       buildPartyTreasureFields(currentPartyTreasure);
-      buildInventoryFields(savedPlayer);
       if (statusDiv) {
         statusDiv.textContent = quantity > 1
           ? `Sent ${quantity} of ${entry.name || 'item'} to party treasure.`
           : `Sent ${entry.name || 'Item'} to party treasure.`;
       }
     } catch (err) {
-      currentPartyTreasure = originalPartyTreasure;
-      await savePartyTreasureItems(originalPartyTreasure);
-      await loadState();
       if (statusDiv) {
         statusDiv.textContent = `Send to party treasure failed: ${err instanceof Error ? err.message : String(err)}`;
       }
