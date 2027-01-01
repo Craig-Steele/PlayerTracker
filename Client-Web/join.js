@@ -397,6 +397,9 @@ window.addEventListener('DOMContentLoaded', () => {
       const payload = await res.json();
       const player = payload.player || {};
       const displayName = sanitizePlayerDisplayName(player.displayName);
+      if (!hasRealPlayerName(displayName)) {
+        return false;
+      }
       currentPlayerIsReferee = Boolean(player.isReferee);
       if (displayName) {
         localStorage.setItem('playerLoginName', displayName);
@@ -523,11 +526,14 @@ window.addEventListener('DOMContentLoaded', () => {
   async function initJoinPage() {
     await fetchCampaign();
     syncCampaignEventStream();
-    const savedName =
-      sanitizePlayerDisplayName(localStorage.getItem('ownerName')) ||
-      sanitizePlayerDisplayName(localStorage.getItem('playerDisplayName')) ||
-      sanitizePlayerDisplayName(localStorage.getItem('playerLoginName')) ||
-      sanitizePlayerDisplayName(localStorage.getItem('playerName'));
+    const savedName = [
+      localStorage.getItem('ownerName'),
+      localStorage.getItem('playerDisplayName'),
+      localStorage.getItem('playerLoginName'),
+      localStorage.getItem('playerName')
+    ]
+      .map(sanitizePlayerDisplayName)
+      .find(hasRealPlayerName) || '';
     if (savedName && playerNameInput) {
       playerNameInput.value = savedName;
     }
